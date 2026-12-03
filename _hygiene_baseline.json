@@ -1,0 +1,23 @@
+{
+  "redefinitions": {
+    "_rag_config.py": 1
+  },
+  "silent_handlers": {
+    "code_insight.py": 3,
+    "content_safety.py": 2,
+    "imaging_archives.py": 2,
+    "math_bridge.py": 1,
+    "mcp_project_test/audit/findings.py": 1,
+    "paper_ingest.py": 3,
+    "rag_tools.py": 1,
+    "research_tools.py": 2
+  },
+  "unused_imports": {
+    "_rag_config.py": 1,
+    "math_bridge.py": 5,
+    "mcp_project_test/corpus_check.py": 1,
+    "mcp_project_test/make_project.py": 1,
+    "mcp_project_test/reg_check.py": 1,
+    "paper_ingest.py": 1
+  }
+}

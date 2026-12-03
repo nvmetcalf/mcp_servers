@@ -1,0 +1,149 @@
+{
+  "$schema_note": "Generated from cline_mcp_settings.json by _generate_roo_mcp.py. Do not hand-edit; run python _generate_roo_mcp.py instead.",
+  "mcpServers": {
+    "research-tools": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/research_tools.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "latex-tools": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/latex_tools.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "symbolic-math": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/symbolic_math.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "data-analysis": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/data_analysis.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "spatial-math": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/spatial_math.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "graphics-assets": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/graphics_assets.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "xr-tools": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/xr_tools.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "neuroimaging": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/neuroimaging.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "imaging-archives": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/imaging_archives.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "environment": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/environment.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "verification": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/verification.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "code-insight": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/code_insight.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "structured-data": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/structured_data.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "paper-ingest": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/paper_ingest.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "math-bridge": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/math_bridge.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "game-physics": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/game_physics.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "content-safety": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/content_safety.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "rag-tools": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/rag_tools.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    }
+  }
+}

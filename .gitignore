@@ -1,0 +1,54 @@
+# Byte-compiled / cache
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Virtualenvs
+venv/
+.venv/
+env/
+
+# Generated output and scratch. _scratch/ is the only directory a cleanup may
+# delete without asking; nothing in it is a project file.
+_scratch/
+*.log
+
+# The RAG corpus. This is team-authored content, not source: shards are an
+# append-only log of what people indexed, and the SQLite index is derived from
+# it and rebuildable with rag_rebuild_index. Neither belongs in git.
+rag_store/
+rag_inbox/
+
+# Downloaded or extracted research artifacts (paper-ingest / research-tools
+# write these on demand).
+research_pdfs/
+processed_research/
+extracted_figures/
+extracted_tables/
+
+# Model weights and llama.cpp binaries (~1.5 GiB). See
+# sentence_transform_model/README.md for what to place here.
+sentence_transform_model/*.gguf
+sentence_transform_model/*.tar.gz
+sentence_transform_model/*.zip
+models/
+llama-server
+llama-server.exe
+
+# Machine-local credential vaults. These are Fernet-encrypted but still hold
+# live archive passwords; they are created per machine and must never be
+# committed, shared, or pasted into a chat.
+.mcp_xnat_vault.enc
+.mcp_loni_vault.enc
+.xnat_key.key
+.key
+*.enc
+
+# Per-machine paths that are not portable.
+local_shards/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

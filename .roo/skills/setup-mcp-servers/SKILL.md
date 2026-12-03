@@ -1,0 +1,130 @@
+---
+name: setup-mcp-servers
+description: Install, register, relocate and verify these MCP servers end to end. Use when servers show as failed to start, when tools are missing after a config change, when the repo has been cloned to a new machine or path, or when deciding whether to enable rag-tools. Covers the generate-then-install-then-reload trap, the absolute-path rewrite, and how to confirm each step actually took effect.
+---
+
+# Setting Up These Servers
+
+Four steps, and each one has a way to look complete while doing nothing. Verify
+each rather than assuming it.
+
+```
+install deps -> relocate paths -> generate settings -> INSTALL settings -> reload
+```
+
+## 1. Dependencies
+
+```bash
+python -m venv venv && source venv/bin/activate   # .\venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python -c "from mcp.server.mcpserver import MCPServer; print('ok')"
+```
+
+If you skip the venv on purpose, **pin the absolute interpreter path** in the
+server block. A bare `python` resolves through `PATH`, so with two interpreters
+the client launches one that has no `mcp` in it and every server dies on import.
+
+## 2. Relocate the absolute paths
+
+The registration block stores absolute paths, so a fresh clone points every
+server at the machine that generated it.
+
+```bash
+python _relocate.py          # discover the claimed root, rewrite it, regenerate
+python _relocate.py --check  # report drift, write nothing
+```
+
+It discovers the *current* claimed root from the block's own entry points, so it
+is idempotent and works however many times the repo has moved.
+
+It will report `HAND-EDIT` for `cline_mcp_settings_open-webui.json`. That file
+spells the same drive as a WSL mount (`/mnt/Public/...`), which cannot be derived
+from a drive letter. That is expected, not a failure — edit it by hand if you use
+Open WebUI.
+
+## 3. Generate, then actually install
+
+`mcp_setup.txt` section 3 is the source of truth.
+
+```bash
+python _generate_settings.py            # -> cline_mcp_settings.json (an artifact)
+python _generate_roo_mcp.py             # -> .roo/mcp.json for Roo Code
+```
+
+**The generated file is not the live config.** Cline reads:
+
+```
+%USERPROFILE%\.cline\data\settings\cline_mcp_settings.json   (Windows)
+~/.cline/data/settings/cline_mcp_settings.json               (macOS / Linux)
+```
+
+```powershell
+Copy-Item .\cline_mcp_settings.json "$env:USERPROFILE\.cline\data\settings\cline_mcp_settings.json" -Force
+```
+
+Then reload the window. **Regenerating without copying is a no-op that looks
+exactly like a reload that failed** — this has cost a full debugging session
+before. Confirm with:
+
+```
+diff_structured_documents(<live path>, <generated path>)   # must report identical
+```
+
+## 4. Verify, in this order
+
+```bash
+python _validate_servers.py       # every server imports and exposes its tools
+python _generate_registry.py      # real tools/list handshake against all 18
+```
+
+Then, from inside the agent:
+
+```
+report_environment_capabilities   # which optional binaries/vaults exist
+probe_mcp_server_handshakes       # per-server verdict + real traceback
+```
+
+`probe_mcp_server_handshakes` distinguishes `DIED_BEFORE_INITIALIZE` (it crashed
+on import and closed stdout) from `INITIALIZE_TIMEOUT` (it is just slow). Those
+need opposite fixes, and nothing else in the client separates them.
+
+**A server that answers OK there while your editor still shows no tools means
+reload the client.** An MCP client caches a dead connection until reload; the
+fix is not another edit to the file.
+
+## rag-tools: decide deliberately
+
+It is the only server needing model weights (~1.5 GiB, not in git — see
+`sentence_transform_model/README.md`). Without them it starts and reports
+`llama_server.answering: false` rather than crashing, so leaving it out is a
+clean choice, not a broken install.
+
+If you enable it:
+
+```
+rag_describe_embedding_model   # reads the GGUF header, works with the server down
+rag_validate_config            # prints the exact llama-server command line
+rag_health_check               # answering: true
+```
+
+Two config keys cause most pain:
+
+- `collaboration.local_index_dir` must be on **local disk**. `open_store` refuses
+  a network-share SQLite path, and SQLite over a share is how a store gets locked
+  or corrupted.
+- `collaboration.shared_dir` is the team's append-only log. Point everyone at one
+  directory; each machine rebuilds its own index from it, so teammates can run
+  different embedding models and still get a coherent index.
+
+Give `rag-tools` a 420-second timeout. A rebuild re-embeds the whole corpus, and
+the timeout does **not** cancel the work — later calls queue behind it and time
+out too, which looks like a broken search. Before debugging, read
+`rag_report_store`'s chunk count twice a minute apart: a climbing number means a
+rebuild is draining.
+
+## Archives
+
+XNAT and LONI read Fernet-encrypted local vaults and reject non-HTTPS endpoints
+deliberately. LONI also needs `LONI_LOGIN_URL` and `LONI_DOWNLOAD_URL_TEMPLATE`
+because its endpoints are not standardised. Establish the session first; a
+failure there means stop.

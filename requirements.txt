@@ -1,0 +1,66 @@
+# Runtime dependencies for the 18 MCP servers.
+# Python 3.10 or newer (the `mcp` package requires it).
+#
+#   python -m pip install -r requirements.txt
+#
+# Verified against the import graph of the shipped servers, not a wish list:
+# every entry below is imported by at least one server module.
+
+# The server framework. Every server does
+#   from mcp.server.mcpserver import MCPServer
+mcp
+
+# HTTP. research_tools, latex_tools, imaging_archives, paper_ingest, rag_tools,
+# content_safety. content_safety also owns the shared fetch guard that the
+# others reuse, so it is not optional.
+requests
+urllib3
+
+# HTML boilerplate stripping in extract_full_webpage_content
+beautifulsoup4
+
+# PDF text, table, figure and equation extraction (paper_ingest, research_tools,
+# math_bridge); also reads .glb binaries in graphics_assets.
+pymupdf
+
+# Web search backends for search_the_web. ddgs is the current package name;
+# duckduckgo_search is the old one and is imported as a fallback.
+ddgs
+duckduckgo_search
+
+# arXiv client for fetch_from_arxiv
+arxiv
+
+# Bio.Entrez, used by fetch_from_pubmed
+biopython
+
+# Numerics. scipy.io backs peek_signal_matrices (.mat files).
+numpy
+scipy
+
+# NIfTI loading in neuroimaging
+nibabel
+
+# Symbolic algebra: symbolic_math and every tool in math_bridge
+sympy
+
+# render_latex_equation_to_png and equation plotting
+matplotlib
+
+# Fernet decryption of the local XNAT / LONI credential vaults
+cryptography
+
+# ---------------------------------------------------------------------------
+# Optional. The servers degrade honestly without these; they do not fail.
+# ---------------------------------------------------------------------------
+
+# synthesize_procedural_noise_texture uses Pillow for PNG output and falls back
+# to a built-in zlib writer without it, so a heightmap never fails just because
+# an imaging library is missing.
+# pillow
+
+# Windows has no system tz database. Without tzdata,
+# convert_datetime_between_formats still handles 'Z' and fixed offsets like
+# '+05:30', but named zones such as 'Asia/Kolkata' raise ZoneInfoNotFoundError,
+# which the tool reports as an invalid timezone instead of guessing.
+# tzdata

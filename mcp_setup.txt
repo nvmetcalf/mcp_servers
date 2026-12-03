@@ -1,0 +1,977 @@
+LOCAL MCP SERVER SETUP
+
+These are 18 stdio MCP servers, grouped by workflow rather than by library.
+Cline launches each one as a subprocess, so the interpreter you point Cline at
+must already have the dependencies installed. Section 3 uses a bare "python",
+resolved through PATH, which is fine when exactly one interpreter holds those
+dependencies. If you keep more than one Python, pin the absolute path instead --
+section 3 explains both.
+
+
+1. CREATE THE ENVIRONMENT
+
+A virtualenv is optional. If you want the servers in your normal user
+interpreter, skip to step 2 and run the pip install without activating anything;
+section 3's bare "python" will then find it. Create a venv if you want the
+dependencies isolated, in which case pin the absolute interpreter path in
+section 3 rather than relying on PATH.
+
+Windows (PowerShell):
+    cd <this folder>
+    python -m venv venv
+    .\venv\Scripts\Activate.ps1
+    python -m pip install --upgrade pip
+
+macOS / Linux:
+    cd <this folder>
+    python3 -m venv venv
+    source venv/bin/activate
+    python -m pip install --upgrade pip
+
+
+2. INSTALL DEPENDENCIES
+
+    pip install mcp requests beautifulsoup4 pymupdf ddgs duckduckgo_search \
+        arxiv biopython numpy scipy nibabel sympy matplotlib cryptography
+
+What each one is for:
+    mcp                 the server framework (from mcp.server.mcpserver import MCPServer)
+    requests            every HTTP call in research_tools, latex_tools,
+                        imaging_archives
+    beautifulsoup4      HTML boilerplate stripping in extract_full_webpage_content
+    pymupdf             PDF text, table and figure extraction (paper_ingest, and
+                        research_tools); also reads .glb binaries
+    ddgs                DuckDuckGo source for search_the_web
+    duckduckgo_search   fallback import if the package is named the old way
+    arxiv               fetch_from_arxiv
+    biopython           Bio.Entrez, used by fetch_from_pubmed
+    numpy scipy         numerics; scipy.io backs peek_signal_matrices (.mat files)
+    nibabel             NIfTI loading in neuroimaging
+    sympy               symbolic_math, and every tool in math_bridge
+    matplotlib          render_latex_equation_to_png and equation plotting
+    cryptography        Fernet vault decryption for XNAT and LONI credentials
+
+Optional:
+    pillow              only improves synthesize_procedural_noise_texture PNG
+                        output. Without it the tool uses a built-in zlib writer,
+                        so it is genuinely optional, not required.
+    tzdata              only matters on Windows, which has no system tz database.
+                        Without it convert_datetime_between_formats still handles
+                        fixed offsets like '+05:30' and 'Z', but named zones such
+                        as 'Asia/Kolkata' raise ZoneInfoNotFoundError, which the
+                        tool reports as an invalid timezone instead of guessing.
+
+Deliberately NOT needed any more: shot-scraper, scholarly, black. They belonged
+to tools that have been deleted.
+
+game_physics and content_safety are stdlib-only on purpose. content_safety in
+particular imports requests solely to reuse one shared fetch guard; nothing in
+either server needs a package that the list above does not already cover, so
+registering them cannot fail on a missing dependency.
+
+
+3. REGISTER THE SERVERS IN CLINE
+
+The block below is the source of truth. Running:
+
+    python _generate_settings.py
+
+turns it into cline_mcp_settings.json in this folder. That file is an artifact, not
+the live config. Cline reads its MCP settings from:
+
+    %USERPROFILE%\.cline\data\settings\cline_mcp_settings.json
+
+so the generated copy has to be copied there to have any effect:
+
+    Copy-Item .\cline_mcp_settings.json "$env:USERPROFILE\.cline\data\settings\cline_mcp_settings.json" -Force
+
+This was missed once and cost a whole reload: the timeout below was regenerated into
+the project folder, the reload was done, and every rag-* call still died at 60s,
+because the live file had never contained a timeout key. Nothing about the reload
+distinguishes "regenerated" from "installed", so verify it rather than assuming it:
+
+    diff_structured_documents(<live path>, <generated path>)   # must report identical
+
+or compare the two files with any diff tool. They must be byte-identical in content.
+_verify_all.py fails if the generated file and this block ever disagree, so edit the
+block here and regenerate rather than hand-editing the generated copy -- and then
+install it, because a correct artifact that was never copied changes nothing.
+The generator never writes env values; it only reports which variables are still
+unset, because a blank value and an absent one are not the same thing to the code
+that reads them.
+
+One server carries a per-server timeout, and only one needs it. rag-tools is given
+420 seconds because a full index rebuild or a sweep re-embeds the whole corpus,
+which takes minutes, against a client default of 60. The important part is what the
+timeout does NOT do: it does not cancel the work. The server keeps rebuilding and
+keeps holding the single embedding daemon, so every later rag-* call queues behind
+it and times out as well -- a search starts failing too, for a reason that has
+nothing to do with the search. If rag calls start timing out in a row, check
+rag_report_store's chunk count twice a minute apart before debugging anything: a
+number that is still climbing means a rebuild is draining, not that the server is
+broken. The same 420 seconds is the budget the project's own tool-coverage plan
+already assigns to rag_rebuild_index and rag_sweep_now, so client and test plan now
+agree on how long a rebuild may take. Two things have to happen for a change here to
+bite, in this order: the generated file must be copied to the live path above, and
+then Cline must be reloaded. The live file is not re-read live, and reloading without
+installing is a no-op that looks exactly like a reload that failed to work.
+
+Section 4 advises leaving imaging-archives out until the archive vaults exist. That
+is a preference rather than a requirement: the server starts fine with no vault, and
+its twelve archive tools refuse cleanly instead of reaching the network, which
+_smoke_run.py asserts as the expected behaviour. Both shapes are therefore
+supported. The default writes all eighteen servers; add --no-archives to write
+seventeen. The verification gate accepts either, because which one you want is your
+call, and rejects anything else -- so a hand-edited file is still caught.
+
+Or copy the block into Cline's own mcp_settings.json. The command below is just
+"python", which
+relies on PATH lookup. Cline spawns servers directly rather than through a
+shell, but on Windows that lookup still searches PATH and appends .exe, so a
+bare "python" resolves without cmd.exe being involved. Note it is PATH
+resolution, not shell resolution: shell aliases, functions and .cmd shims do NOT
+work this way -- only real executables on PATH do.
+
+Two caveats before you keep the short form:
+
+  - Cline inherits PATH from whatever launched it. After changing PATH, restart
+    VS Code, or the servers will keep the old value and fail to start.
+  - "python" means "whatever is first on PATH right now". Install a second
+    interpreter later (conda, a venv, the Microsoft Store) and all seventeen
+    servers silently switch to it and start failing with ModuleNotFoundError,
+    which shows up in Cline only as a server that will not launch.
+
+Check which interpreter you are actually getting:
+
+    python -c "import sys; print(sys.executable)"
+
+To pin it instead, replace "python" with an absolute path. Inside the JSON
+string use forward slashes or double backslashes:
+
+    "command": "C:/Users/<you>/AppData/Local/Python/pythoncore-3.15-64/python.exe"
+
+The script paths in "args" stay absolute either way.
+
+{
+  "mcpServers": {
+    "research-tools": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/research_tools.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "latex-tools": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/latex_tools.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "symbolic-math": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/symbolic_math.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "data-analysis": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/data_analysis.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "spatial-math": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/spatial_math.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "graphics-assets": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/graphics_assets.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "xr-tools": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/xr_tools.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "neuroimaging": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/neuroimaging.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "imaging-archives": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/imaging_archives.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "environment": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/environment.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "verification": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/verification.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "code-insight": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/code_insight.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "structured-data": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/structured_data.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "paper-ingest": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/paper_ingest.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "math-bridge": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/math_bridge.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "game-physics": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/game_physics.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "content-safety": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/content_safety.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": []
+    },
+    "rag-tools": {
+      "command": "python",
+      "args": [
+        "Z:/Projects/mcp_servers/rag_tools.py"
+      ],
+      "disabled": false,
+      "alwaysAllow": [],
+      "timeout": 420
+    }
+  }
+}
+
+Leave imaging-archives out until you actually have XNAT or LONI
+credentials. A disabled server is worse than an absent one: the rules
+file will still tell Cline to call tools that are not there.
+
+XNAT uses a local Fernet vault. Nothing is ever passed through chat.
+    ~/.xnat_key.key          the Fernet key
+    ~/.mcp_xnat_vault.enc    encrypted JSON: {"base_url","username","password"}
+base_url must be https:// or xnat_establish_connection refuses to proceed.
+
+LONI uses ~/.mcp_loni_vault.enc (encrypted JSON with "username" and
+"password") plus these environment variables, because the endpoints differ per
+institution and are not guessable:
+    LONI_LOGIN_URL                required, https, the real form endpoint
+    LONI_DOWNLOAD_URL_TEMPLATE    required to download; must contain {subject_id}
+                                  and {scan_id}
+    LONI_VERIFY_URL               optional, but without it the session cannot be
+                                  confirmed and the tool reports SESSION_UNVERIFIED
+    LONI_SESSION_COOKIE           optional fallback, 'name=value;name=value', for
+                                  institutions whose SSO blocks password posts
+
+NCBI asks for a contact address when you use Entrez heavily:
+    NCBI_EMAIL                    optional, defaults to researcher@localhost
+
+OpenAlex runs a shared open queue and a faster polite queue:
+    OPENALEX_MAILTO               optional, your address. Setting it moves
+                                  search_the_web, trace_citation_network and
+                                  resolve_open_access_pdf onto the polite queue,
+                                  which is the difference between a 429 and a
+                                  normal answer under load. It is also appended to
+                                  the User-Agent sent to OpenAlex, Wikipedia and
+                                  NCBI, so a site under load can reach you instead
+                                  of blocking you. It is never sent to arbitrary
+                                  pages the tools scrape.
+
+A local library is checked before the network is used:
+    PAPER_LIBRARY_DIR             optional, path-separator separated. Extra
+                                  read-only directories that find_local_paper
+                                  searches, and that resolve_open_access_pdf
+                                  consults before it probes any publisher URL.
+                                  download_paper_pdf's own output_dir is always
+                                  searched too. Nothing is ever written here --
+                                  the tools read and re-hash, they do not cache
+                                  into a corpus you may also be reading by hand.
+
+These tools present one stable, self-describing client identity and honour
+Retry-After when a server asks to be waited on. They do not rotate User-Agent
+strings, and that is deliberate: rotating them from a single client is the
+behaviour a bot farm shows, and it draws the block it was meant to dodge.
+
+FreeSurfer, if you use the surface tools:
+    SUBJECTS_DIR                  the FreeSurfer subjects directory that
+                                  convert_mni152_to_surface_fsaverage needs
+
+Call report_environment_capabilities to see which of these are actually set; it
+reports presence only and never returns a value.
+
+
+5. OPTIONAL EXTERNAL BINARIES
+
+The servers work without these, and each one says so in its output rather than
+pretending to have run:
+    pdflatex / xelatex / lualatex   validate_and_compile_latex
+    glslangValidator                compile_shader_with_glslang (returns
+                                    COMPILER_NOT_AVAILABLE when absent)
+    A FreeSurfer subject dir        convert_mni152_to_surface_fsaverage, which
+                                    reports the missing path instead of inventing
+                                    a surface
+
+
+6. VERIFY THE INSTALL
+
+Run the one gate; it runs the twenty-two checks below and prints a single summary:
+
+    python _verify_all.py
+
+It exits non-zero if anything fails, and writes _scratch/_verify_report.txt. Results
+are streamed to that file one gate at a time, and the run ends with a
+"[RUN COMPLETE] ... verdict=PASS|FAIL" trailer. Read that trailer before reading any
+verdict line: a report with no trailer was INTERRUPTED, which is not the same fact as
+a gate having failed, and the last gate line tells you where it stopped. Before
+streaming, an interrupted run left either nothing or the previous run's report, and
+both read as a failure.
+
+The twenty-two checks it wraps:
+
+    python _check_rules.py       fails if clinerules.txt names a tool that is
+                                 not registered
+    python _check_setup_doc.py   fails if the mcpServers block in this file is
+                                 invalid JSON, names a server that does not
+                                 exist, or points at a script that is not there
+    python _check_bindings.py    fails if a server reads a name it never binds
+                                 (a lost `try: import X except ImportError`
+                                 guard, which crashes that tool every call)
+    python _check_hygiene.py     fails if a server imports a module it never
+                                 references, or has a broad `except Exception`
+                                 that keeps nothing about what it caught and
+                                 never says why. A handler may stay silent only
+                                 by explaining itself in a comment beside it
+    python _check_network_door.py
+                                 fails if a server opens a socket outside
+                                 guarded_get without a written NET-EXEMPT reason,
+                                 or passes verify=False (never allowed). It also
+                                 requires any requests.get/post call to state its
+                                 redirect policy explicitly: requests follows
+                                 redirects by default, so a call that never
+                                 mentions allow_redirects can be sent to a private
+                                 address by one 302 from a host that passed every
+                                 check, and that claim is not something a
+                                 fixed-authority marker gets to assert. It runs a
+                                 self-test on synthetic source first and refuses to
+                                 report on the tree if its own detector does not
+                                 fire, since a scan that matches nothing also
+                                 prints a clean tree
+    python _pin_test.py          proves the guard resolves a name once and never
+                                 resolves it again. It runs a real local HTTP
+                                 server, validates an address that is NOT where the
+                                 name resolves, and fails if that server receives a
+                                 request. Also asserts the connected peer matches
+                                 the validated address, that a redirect hop gets
+                                 its own pin, and that pinning leaves the Host
+                                 header and the TLS server name untouched
+    python _cap_test.py          proves max_bytes bounds the DOWNLOAD rather than
+                                 slicing a body that already arrived. It streams a
+                                 chunked body from a local server and counts what
+                                 the server manages to write: a cap applied after
+                                 buffering let the peer push 8 MB for a 1 KB cap,
+                                 while still returning a message that accurately
+                                 named the cap, which is what made it look like a
+                                 control. Also asserts an under-cap body arrives
+                                 byte-exact with .content and .text intact, that
+                                 the cap survives a redirect hop, and that the
+                                 capped path and the pinned path work together.
+                                 It also proves a streamed response releases the
+                                 Session that opened it, on a clean read and on
+                                 the caller walking away mid-body -- the caller
+                                 receives the response and never the session, so
+                                 without that binding the pool and its sockets
+                                 survive until collection
+    python _stream_test.py       proves a paper PDF is streamed to disk rather than
+                                 buffered whole. A local server counts what it
+                                 managed to write while the caller was still
+                                 reading; a body pulled fully into memory before
+                                 the size check fails this control even though the
+                                 message it returns names the cap correctly, which
+                                 is what made the old behaviour look guarded
+    python _validate_servers.py  imports all 18 servers and lists their tools
+    python _check_correctness.py recomputes 40 hand-computed answers and fails
+                                 if a tool returns a wrong one. Each expected
+                                 value is derived on paper before the tool is
+                                 called -- a 2x2 determinant, the roots of a
+                                 factorable quadratic, Bonferroni as p*m,
+                                 Holm's running max, Hedges' g as d*(1-3/(4df-1)),
+                                 2*sqrt(2) across a 3x3 grid -- and the gate
+                                 refuses to run at all until its own comparison
+                                 machinery rejects 8 deliberately wrong
+                                 expectations, because a gate that cannot fail
+                                 prints a clean sheet either way.
+                                 NOT YET RESTORED: the lost version ran ~155
+                                 answers rather than 40. Its other property --
+                                 catching a tool that reported success while
+                                 admitting it checked less than it claimed, whether
+                                 by silent truncation or a stubbed branch -- is now
+                                 covered, but by _check_no_silent_stubs.py rather
+                                 than here, because it is a claim about the shape of
+                                 every tool rather than about a number, and folding
+                                 it in would have made two unrelated failures look
+                                 like one. The ~155-answer count is still not
+                                 restored: these 40 are hand-derived, and padding to
+                                 a bigger number with expectations taken from the
+                                 tools themselves would raise the count while
+                                 weakening the gate.
+    python _domain_invariants.py checks numeric claims against oracles that refuse
+                                 to reuse the tool's own formula: closed-form
+                                 graph families whose answers are textbook (K3,
+                                 K4, K5 have degree n-1, density 1, clustering 1;
+                                 a star K1,k has mean degree 2k/(k+1) and no
+                                 triangles; the ring C_n has degree 2 and density
+                                 2/(n-1)), a triple-by-triple recount of
+                                 transitivity with no matrix power anywhere in it,
+                                 the handshaking lemma, the definition of a
+                                 frustum (six inward unit normals; the axis point
+                                 mid-frustum inside all six, a point behind the
+                                 camera outside at least one), and ordering
+                                 theorems that hold between correction methods for
+                                 any family of p-values -- Bonferroni is min(1,mp),
+                                 Sidak is 1-(1-p)^m and Bernoulli bounds it above
+                                 by mp, and neither Holm nor BH may exceed
+                                 Bonferroni. Found a clustering coefficient of 2.0
+                                 for a triangle, and a rank-biserial signed opposite
+                                 to the Cohen's d printed beside it -- both of them
+                                 well-formed JSON, and both invisible to a gate that
+                                 only re-derives the formula under test. Its final
+                                 section plants five faults and requires all five to
+                                 be detected, because a harness that cannot fail has
+                                 not checked anything.
+                                 RESTORED: a projection matrix is now checked
+                                 against its own definition. The planes were always
+                                 verified; the matrix beside them was not, and they
+                                 are two separate outputs of one call. It must send
+                                 the near plane to NDC z=-1 and the far to z=+1, stay
+                                 monotonic and inside [-1,1] across 41 samples, cross
+                                 zero at exactly 2fn/(f+n), and put the near-plane
+                                 corner at x=+1. The zero-crossing is the one that
+                                 pins the z row independently of the endpoints, so a
+                                 matrix reaching both endpoints by cancelling two
+                                 errors still fails. Stereo is asserted as mirror
+                                 symmetry only, never as a convergence claim,
+                                 because where the eyes converge is a convention this
+                                 project has deliberately left open. Three planted
+                                 faults must be caught, including a [0,1]-range depth
+                                 row that is monotonic and in range and so survives
+                                 every range check -- which is why the exact endpoint
+                                 values are not redundant with them.
+    python _domain_review.txt    not a script, a sheet. The conventions automation
+                                 cannot settle -- each with what changes if you
+                                 disagree. Five of them (edge sign, symmetrisation,
+                                 the Cohen's d denominator, the atlas vote radius,
+                                 the near-field gain clamp) are arguments now whose
+                                 effect is echoed back in the result, so the choice
+                                 travels with the number instead of being lost; the
+                                 rest stay open because no parameter can say what a
+                                 field means. Read it before the first real call:
+                                 while nothing has been published, every item is
+                                 free to change today and expensive afterwards.
+    python _smoke_run.py         exercises every registered tool and holds each to
+                                 the return contract IT declares: a tool annotated
+                                 -> dict must answer strict JSON (Python's bare
+                                 NaN/Infinity are rejected), a tool annotated -> str
+                                 must answer prose that is not a traceback. Requiring
+                                 JSON of a prose tool was itself a bug. Coverage is
+                                 derived from master_tool_registry.json, so a tool with
+                                 no plan case and no fallback is UNCOVERED_TOOLS rather
+                                 than silence; excluded servers must be declared with a
+                                 reason. Writes _scratch/smoke_run.txt. An MCP result
+                                 flagged is_error is a failure even when the call
+                                 "succeeded", because FastMCP turns an uncaught
+                                 exception into a well-formed result carrying a
+                                 traceback, and json.loads() of that raises inside the
+                                 harness and looks like a harness crash instead of the
+                                 real tool bug it is.
+    python _check_paper_math.py  checks the paper-ingest and math-bridge tools
+                                 against a synthetic PDF whose correct answer is
+                                 known by construction, because the fixture is
+                                 built in the gate: it chose which line goes in
+                                 which column, so it knows what reading order has
+                                 to come back out. Covers column-major order
+                                 across a gutter, the published character
+                                 accounting identity closing exactly, every block
+                                 carrying a page and a bbox, a bitmap page named
+                                 a scan that needs OCR rather than reported as
+                                 zero characters, a variable named pi staying a
+                                 Symbol instead of becoming 3.14159, and the
+                                 numeric-example check refusing to pass on an
+                                 unbound symbol, and an ASCII norm bar ||x|| being
+                                 refused BY NAME. That clause is load-bearing: the
+                                 tool used to answer it with a bare SyntaxError, and
+                                 the worse failure by far is a parser that quietly
+                                 reads ||x|| as nested abs() and returns a plausible
+                                 wrong value. The gate therefore fails if the refusal
+                                 does not actually say "norm".
+                                 KNOWN GAP, ASSERTED AS A GAP: math_bridge cannot
+                                 read back implicit multiplication against a
+                                 parenthesised group. sympy renders n*(n-1)/2 as
+                                 \frac{n \left(n - 1\right)}{2}, and the reader
+                                 parses "n(" as a function application, so
+                                 \frac{n(n-1)}{2} fails outright. It reports NOT
+                                 COMPARABLE rather than guessing, which is the
+                                 safe behaviour, so the gate asserts the refusal
+                                 -- a change that starts claiming LOSSLESS here
+                                 would be a silently wrong translation, not a fix.
+                                 RESTORED: a ruled table is no longer cropped as a
+                                 figure. The gate draws a real 3x3 vector grid with
+                                 text in every cell onto a third page of the same
+                                 fixture and asserts both halves -- the grid returns
+                                 as a table with >=3 rows, >=3 columns and its header
+                                 cells intact, AND the same page yields no figure
+                                 covering more than half the page. Only the second
+                                 half catches the real failure: nine line segments
+                                 clustered into one picture still look exactly like
+                                 the results table, and what is lost is the cells and
+                                 the caption that can no longer be attached to them.
+
+    python exec_guard.py           runs the capability gate's own corpus: hostile
+                                   samples must all be refused AND benign ones
+                                   all admitted. Both halves matter. A guard that
+                                   only ever fails on attack code is untested
+                                   against the ordinary formulas and functions
+                                   the tools exist to accept, which is how the
+                                   first version broke min(2, 5) while still
+                                   looking perfectly secure.
+
+    python _import_probe_test.py   proves the opt-in package import cannot wedge
+                                   the server, using a module that genuinely
+                                   blocks at import. Its last control asserts
+                                   the child really executed and really wrote its
+                                   marker -- without that, "it timed out" would
+                                   prove nothing about whether code ran.
+
+    python _check_dangerous_primitives.py
+                                   the permanent form of the dangerous-primitive
+                                   audit. Reads syntax, not text: eval/exec/
+                                   compile/__import__, os.system and os.popen,
+                                   subprocess with shell=True (including a
+                                   non-literal flag, which cannot be reviewed by
+                                   reading the call), pickle/marshal/shelve/ctypes
+                                   imports, yaml.load, torch.load, numpy
+                                   allow_pickle, and extractall. A text grep over
+                                   the same tree produced 125 hits that were
+                                   re.compile, the word "eval" in a docstring
+                                   describing the threat, and getattr on an AST
+                                   node. Hazards that are wanted are sanctioned as
+                                   named (file, kind) pairs with the reason beside
+                                   them, and a sanction that stops matching
+                                   anything fails too. It cannot see hazards added
+                                   inside verification.py's generated child
+                                   program, which is a string; what bounds that is
+                                   exec_guard, and the gap is stated in the file.
+
+    python _check_skills.py
+                                   every tool a .cline/skills/*/SKILL.md names
+                                   against the registry, using the same edit-distance
+                                   detector _check_rules.py uses rather than a second
+                                   one that could disagree about what a real tool is.
+                                   Also fails a skill Cline would silently refuse to
+                                   load: frontmatter name not matching its directory,
+                                   a missing or over-1024-character description, no
+                                   frontmatter block, or a body past the ~5k-token
+                                   guidance. Skills are loaded on demand, so a renamed
+                                   tool ages there and not in the rules file. Like
+                                   _check_rules.py it cannot catch a wholly invented
+                                   name, because response fields are backticked too;
+                                   that limit is stated in the file.
+
+    python _check_gate_inventory.py
+                                   the prose count and the gate list against what
+                                   the suite actually runs. That prose read "nine
+                                   checks", then "fifteen", while seventeen ran.
+                                   Membership is compared in both directions, not
+                                   just the number, so a doc naming the right
+                                   quantity of scripts -- three of them stale, two
+                                   live ones missing -- no longer passes. Reads
+                                   _verify_all.py by parsing it, never importing
+                                   it, because importing would run the whole suite
+                                   inside a check meant to be a fast structural
+                                   claim.
+
+    python _check_no_silent_stubs.py
+                                   fails if a registered tool is a stub (a body of
+                                   only pass / ... / raise NotImplementedError, or
+                                   a return of the literal "not implemented") or
+                                   caps a result at a literal length without putting
+                                   a marker in its own payload. It does not forbid
+                                   truncation -- bounding output is often right -- it
+                                   forbids truncation the caller cannot see. On its
+                                   first run it found four real ones: an inspected
+                                   URL echoed at 400 characters with no length, so a
+                                   reader could not tell a 400-character URL from a
+                                   4000-character one in the one tool whose job is
+                                   reading hostile URLs; a resource file list capped
+                                   at 50 that read as complete; LaTeX error
+                                   highlights capped at 15 of up to 20 collected; and
+                                   a note id abbreviated to 12 characters inside an
+                                   error message that told the user to go act on it.
+                                   All four now report their own limit rather than
+                                   being allowlisted, so the sanctioned list is empty
+                                   and a new cap fails the run.
+
+    python _check_device_policy.py
+                                   fails if the VRAM device policy stops deciding
+                                   GPU vs CPU the way it claims to. Every llama-server
+                                   this project launches gets its -ngl and --device
+                                   from gpu_plan.py, which offloads only when a GPU's
+                                   FREE VRAM is at least 2x the combined size of every
+                                   model RAG loads (embedding + mmproj if multimodal
+                                   + reranker + generator), and otherwise runs
+                                   -ngl 0 --device none. The 2x is the overhead
+                                   allowance for KV cache, compute buffers and the
+                                   vision encoder -- the surplus a model that "just
+                                   fits" needs before it silently spills. The gate
+                                   injects the probes so the boundary is testable at
+                                   exactly threshold-minus-one, and checks: the rule
+                                   on both sides of the boundary and on it; the GPU
+                                   with the most free VRAM wins; a device whose free
+                                   memory is only a backend BUDGET cannot outrank one
+                                   with a live reading (the real GTX 1050 Ti here
+                                   reports ~352 MiB live against 3614 MiB from
+                                   --list-devices, while an Intel iGPU advertises
+                                   7462 MiB of shared memory and would win on the
+                                   lie); strict mode refuses an unverified number
+                                   outright; enabled=false leaves argv untouched;
+                                   -ngl and --device are rewritten exactly once rather
+                                   than appended beside the configured value; and
+                                   only models that will actually load are charged.
+                                   It also checks the reporting surface, because the
+                                   only symptom of a CPU fallback is "it got slow":
+                                   the decision must reach rag_health_check and
+                                   rag_report_store, a daemon this process merely
+                                   reuses is reported as unknown rather than as a
+                                   policy match, and two roles landing on different
+                                   devices is surfaced as a split rig.
+
+    python _generate_settings.py --check
+
+    python _generate_settings.py --check
+                                   fails if the committed mcp.json no longer
+                                   matches the servers, which is how a server added
+                                   to the project silently stops being loadable
+                                   until someone restarts Cline and wonders why the
+                                   new tools never appear
+
+    python _generate_registry.py --check
+                                 fails if master_tool_registry.json no longer
+                                 matches the live servers -- a tool renamed, a
+                                 parameter changed, a server added and never
+                                 published. It builds the registry in memory and
+                                 writes nothing; the timestamp alone is not drift
+    python _generate_registry.py rebuilds master_tool_registry.json from the
+                                   live servers; run it after any server edit,
+                                   then re-run _check_rules.py
+
+CURRENT STATE OF THE SUITE, STATED HONESTLY. All twenty-two gate scripts are present
+and run. Five of them -- _pin_test.py, _cap_test.py, _stream_test.py,
+_check_paper_math.py and _smoke_run.py -- were absent for most of this project's life
+and were written from the requirement each description states, not recovered, so what
+they check now is what is written above and not what some earlier copy once did. Treat
+those five as newly earned: a property they did not test when they were written is
+still untested, which is why _smoke_run.py reports UNCOVERED_TOOLS by name instead of
+just a pass count.
+
+The [MISSING] mechanism is not decorative now that nothing is missing. _verify_all.py
+runs an absent script as [MISSING], that counts against the verdict, and a run with
+missing>0 is NOT a clean suite however many gates passed -- the trailer prints
+missing=N and verdict=FAIL. Do not read nineteen green lines as twenty-two green ones.
+If a gate script is ever deleted again, the property it owned simply stops being
+checked, and the strongest claim from such a run is that nothing failed among the gates
+that executed.
+
+THREE WERE RESTORED, AND ONE OF THEM ONLY PARTLY. _import_probe_test.py,
+_check_correctness.py and _domain_invariants.py were absent and now run green. The
+first two are full restorations of the property each describes; _domain_invariants.py
+additionally gained a check the lost copy did not have, because building the projection
+matrix oracle exposed that the planes had always been verified and the matrix beside
+them had not. _check_correctness.py is NOT a full restoration and must not be read as
+one: the lost version ran roughly 155 hand-computed expectations and the current one
+runs 44. The count is lower because only values that could be re-derived on paper were
+written back down, and padding the number with expectations read out of the tools
+themselves would have raised the count while hollowing out the gate -- a comparator
+fed its own subject's output as the truth it compares against passes whatever the
+subject does. The gap is 111 unchecked values, and closing it means deriving them, not
+counting them differently.
+
+All of them must pass. _check_rules.py is the one that catches the failure mode
+this project had before: rules that instruct Cline to call tools which do not
+exist. _check_bindings.py catches the other one: a tool that raises NameError on
+every call because its optional-dependency guard went missing in a refactor.
+
+_check_hygiene.py exists because of a third failure mode that the smoke run
+could not see on its own. A tool that answers `Error: PubMed query failed: ...`
+satisfies the rule below, so it looked healthy while an AttributeError made every
+single call crash: the handler discarded the exception, and the message described
+the operation instead of the fault. The smoke run now separates the two by
+recognising the phrasings only the interpreter produces (`object has no attribute`
+and friends) inside an error string, which a remote service never says. Exception
+*names* are not matched, because `f"{exc}"` does not contain them.
+
+Three further checks are deliberately NOT in _verify_all.py, and each for a reason
+that the other two do not share. Run them by hand: the first two after any change to
+the fetch guard or to a fixed-authority endpoint, because they reach the network and
+the suite has to stay runnable offline; the third after any change to the viewer,
+because it needs a Chromium binary and a software rasteriser, neither of which the
+suite may assume.
+
+    python _tls_check.py         fetches three certificates that are wrong in
+                                 three different ways -- right CA and wrong
+                                 hostname, self-signed, and expired -- and fails
+                                 if any of them is accepted. This is the check
+                                 that pinning could have quietly destroyed: a
+                                 transport that connects to a validated address
+                                 but stops checking who owns it would pass every
+                                 other gate in this file. It also fetches one real
+                                 page through the pinned pool to prove the normal
+                                 path still verifies. Takes about a minute, and
+                                 needs a certificate authority that has not
+                                 expired -- regenerate the fixtures with
+                                 mkcert/openssl if it starts failing on the
+                                 expired case.
+    python _redirect_check.py    asks every fixed-authority endpoint what status
+                                 it returns when redirects are refused. The five
+                                 NET-EXEMPT calls all answer allow_redirects=False
+                                 because the gate demands an explicit policy, and
+                                 that is only correct while none of those
+                                 endpoints actually issues a redirect. If one ever
+                                 starts, the tool does not crash -- it returns an
+                                 error string, which the smoke run scores as
+                                 healthy. This is the only check that sees it.
+     python mcp_project_test/viewer/smoke_viewer.py
+                                  the atlas viewer's render path, and the only check
+                                  in this file that opens a browser. Every Python
+                                  gate can pass while the canvas is a flat rectangle:
+                                  a byte-sheared texture, a camera behind the
+                                  frustum, or a shader that emits the clear colour all
+                                  still submit draw calls. This serves the viewer on
+                                  loopback, drives headless Chrome through ANGLE's
+                                  SwiftShader backend so it runs with no GPU and no
+                                  headset, reads the viewer's VBN_STATUS channel, and
+                                  then classifies the screenshot's pixels: it counts
+                                  distinct colours, demands saturated ones inside
+                                  the central band so HUD text cannot stand in for
+                                  output, and refuses any pixel confidently the hue
+                                  of a label the atlas does not hold. It also
+                                  cross-checks the shader's label-to-colour list
+                                  against the atlas metadata in both directions,
+                                  because a hue for a label with no voxels is a
+                                  decoy for anything reading colours back off the
+                                  canvas. This is the only step here that
+                                  distinguishes "the volume rendered" from "a draw
+                                  call happened". It
+                                  refuses rather than skipping: no browser found is a
+                                  FAIL, because a browser test reported as passing
+                                  when no browser ran is the vacuous pass the rest of
+                                  this file exists to prevent. WebXR is asserted as
+                                  handled, never as working -- with no device attached
+                                  UNAVAILABLE is the correct answer and a pass on
+                                  immersive-vr would mean the check was faked.
+                                  It self-tests first, and that self-test has already
+                                  earned its place: the first real run reported five
+                                  checks as "never ran" while the viewer had printed
+                                  PASS for all five, because the checker matched
+                                  prefixes against the raw console line and every line
+                                  carries a VBN_STATUS tag. The harness now proves it
+                                  can read a passing run as passing and a failing run
+                                  as failing, and proves the pixel check rejects a
+                                  flat canvas and a canvas painted only in a phantom
+                                  label's hue, and that the palette cross-check
+                                  fails on both a phantom label and a missing one,
+                                  before it is allowed an opinion about a viewer.
+                                  Takes about a minute.
+
+Note that a passing run legitimately contains the word FAILED inside some tool
+payloads (a shader that will not compile, an incomplete BIDS folder); those are
+the tools reporting real problems correctly, not test failures.
+
+
+EXECUTING CALLER-SUPPLIED CODE
+
+Two tools execute code, and they cannot be removed without deleting the feature:
+verify_implementation_against_reference differential-tests one function against
+another, and benchmark_function_scaling measures how a function scales. Both
+take Python as a string. That string used to go straight to exec() in a
+namespace that contained __import__, which was measured rather than assumed --
+an import os in candidate_source wrote a file to disk and read os.environ, and
+no gate noticed. symbolic_math and math_bridge had the same shape through
+sympy's parser, which eval()s what its transformations hand back.
+
+Everything that turns a string into code now passes exec_guard first:
+
+  * source is parsed and refused for imports outside math/json/random, for bare
+    attribute reads, for any dunder name, for classes, try, with, async, global
+    and nonlocal, and for any name the sandbox does not already bind.
+  * the child runs against a builtins table with no open, __import__, eval,
+    exec, compile or getattr in it, so code that stepped around the AST filter
+    would still find nothing to reach out with.
+  * the child module list is derived from exec_guard.ALLOWED_MODULES rather than
+    repeated, because when the two drifted apart the guard started allowing
+    random while the sandbox still refused it, and every benchmark died with a
+    NameError that named neither problem.
+
+Two things that cost real time to find, recorded because they are not obvious:
+
+  * A restricted global_dict does not restrict anything unless __builtins__ is
+    present AND empty. eval() reinserts the real builtins into any mapping that
+    lacks the key, so a namespace built by carefully filtering names still
+    handed back open and __import__. Pinning it empty then removes the builtins
+    sympy itself relied on, so min, max and abs became Symbols and min(2, 5)
+    turned into a product under implicit multiplication -- the safe builtins
+    have to be restored explicitly, after which the key is pinned empty again.
+  * Adding a guarded copy of a function accomplishes nothing if the original
+    definition is still below it, because Python keeps the last binding. That is
+    what happened twice, once to parse_math and once to _build_parser_globals,
+    and the second was only harmless by accident of line ordering.
+    _check_hygiene.py now fails on any module-level name defined twice, across
+    every top-level module including the gates themselves.
+
+numpy is deliberately not importable from executed code even though
+verification.py used to offer it: np.load has a pickle path and np.fromfile /
+np.memmap reach the filesystem, which reopens exactly what this closes. That is
+a behaviour change, and guard_source names the module in its refusal rather than
+letting the caller debug a missing name.
+
+What this does NOT do, stated here so nobody has to rediscover it: this is an
+application-level capability gate, not a kernel sandbox. It makes accidental and
+opportunistic misuse inert and turns deliberate abuse into something that needs
+a genuine CPython escape. It is not safe to point at code that arrived from
+outside. These tools are for code the user wrote.
+
+DECIDED, 2026-11-27 -- recorded so it is not re-litigated by the next person who
+reads the paragraph above and files it as a defect. The options were: leave the
+guard as the boundary; add resource limits to the child; move caller execution
+behind a real OS boundary (AppContainer / Job Object / container); or stop
+executing caller code at all and accept only pure expressions. The decision was to
+KEEP the guarded allowlist execution as it stands, on the grounds that the boundary
+is documented, that exec_guard.py runs its own corpus as a gate which fails when the
+guard is weakened AND when it is tightened until it refuses real mathematics, and
+that these tools are reached only by code the operator chose to install.
+
+What that decision consciously accepts, so it is accepted rather than overlooked:
+the guard bounds WHAT code can reach, not how much of the machine it can consume. A
+caller can still spend unbounded CPU or memory inside the allowed surface, and an
+escape from the AST allowlist would be total rather than contained. Both are
+accepted for a local tool whose inputs are the operator's own code. If that ever
+stops being true -- if these servers are ever exposed to code from outside, or to
+more than one trust level at once -- the decision above is void and the OS-boundary
+option should be taken up rather than the guard extended. Treat this paragraph as
+the trigger to revisit, not as a licence to.
+
+inspect_python_package_metadata(attempt_import=True) executes a package's
+top-level code, which is what asking for its public names means. It now runs in
+a child with a timeout, so a package that blocks at import can no longer wedge
+the whole MCP server and nothing it loads survives in the server's
+sys.modules -- but the code still runs, so the blast radius is bounded, not
+removed.
+
+
+FETCHING AND DNS REBINDING
+
+guarded_get is the only sanctioned way for a server to fetch a URL a model chose.
+It refuses non-public addresses, re-validates every redirect hop, and caps the hop
+count, because allow_redirects=True turns a single URL check into no check at all.
+
+It also closes the window that checking alone leaves open. Validating a name and
+then handing the name to requests resolves it a second time, and a hostile name
+server can answer publicly to the checker and privately to the fetcher. So the
+address is resolved once and the socket is pinned to one of those exact addresses;
+the name is never looked up again. After connecting, the peer address the kernel
+reports is compared against the validated set and the fetch is refused if it
+disagrees -- that assertion is what turns "the pin silently stopped applying after
+a urllib3 upgrade" into a loud failure instead of a guard that still prints
+"validated".
+
+Two things worth knowing before changing this code:
+
+  * Do not pin by setting the connection's host or _dns_host to an address. In
+    urllib3 2.x `host` is a property over `_dns_host`, so that also rewrites the
+    Host header and the TLS server name, and certificate verification then runs
+    against an IP address. Override the connect step and pass the address to
+    create_connection instead.
+  * urllib3.poolmanager.PoolManager takes no pool_classes_by_scheme argument in
+    2.8; passing one is swallowed by **connection_pool_kw and applies no pin at
+    all. It is an instance attribute, set after construction.
+
+This is the second line of defence. The first is network egress control: a server
+that cannot route to 169.254.169.254, RFC1918, CGNAT or loopback is not relying on
+any of the above being correct, and that also covers the tools that shell out and
+the calls that have not been written yet. guarded_get sets trust_env=False on its
+sessions, so an HTTPS_PROXY in the environment cannot quietly replace the pinned
+pool; if you do route egress through a proxy, the pin then covers the proxy and not
+the destination.
+
+100.64.0.0/10 (RFC 6598 carrier-grade NAT) is blocked explicitly because
+ipaddress.is_private does not cover it and carrier-internal admin panels live
+there. 6to4 and Teredo need no entry: is_private already rejects them, which
+matters because 6to4 embeds an IPv4 address, so 2002:7f00:1:: *is* 127.0.0.1.
+
+
+7. SMOKE TEST PROMPT FOR CLINE
+
+"I have a paper at ./sample_paper.pdf. Parse it with parse_academic_paper, read
+back the Markdown it writes in slices, then use search_the_web to find
+implementations of the main method. For any URL that looks promising, call
+extract_full_webpage_content and tell me plainly when a page comes back as an
+Error instead of pretending you read it. Finally, use solve_symbolic_equation to
+check the central equation in the paper and tell me whether your reading of it
+matches what SymPy returns."
