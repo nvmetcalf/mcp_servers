@@ -66,11 +66,15 @@ confirm your own claim; that is what makes `confirmed` mean anything.
 
 ## 6. After config changes
 
-Changing chunk size, prefixes, pooling or the model invalidates every vector. Run
-`rag_rebuild_index`, then `rag_evaluate_retrieval`. A fingerprint mismatch is a hard
-error, not something to search through: vectors from two configurations are not
-comparable, and querying a mismatched store returns a ranked list that is quietly
-worse instead of failing.
+Changing chunk size, prefixes, pooling, the model, or the `remote_endpoints.embed`
+host invalidates every vector. Run `rag_validate_config` first and fix what it
+reports, then `rag_rebuild_index` once, then `rag_evaluate_retrieval`. A fingerprint
+mismatch is a hard error, not something to search through: vectors from two
+configurations are not comparable, and querying a mismatched store returns a ranked
+list that is quietly worse instead of failing. It blocks `rag_search_keyword` too,
+even though that path never uses a vector — the store declines to answer at all while
+its own numbers are stale. Rebuild once, after the config is final; a rebuild after
+each tweak just re-embeds the same corpus twice.
 
 `rag_evaluate_retrieval` reports `NOT_CONFIGURED` rather than inventing a score, so
 never describe a chunking or fusion change as an improvement without it.

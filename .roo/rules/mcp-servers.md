@@ -48,6 +48,39 @@ write.
   answer.
 - An empty result is a real answer. Do not widen `top_k` past 20 or re-word the
   same query repeatedly.
+- Before trusting a guarantee here, call `rag_workspace_rules()`. It labels every
+  guardrail by what actually holds it up: `code` refuses a call at runtime, `gate`
+  is a property the verification suite confirms at verification time, and
+  `advisory` is prose that binds only an agent choosing to follow it. These are not
+  interchangeable and only the first is a boundary.
+- `rag_guardrail_notes()` returns the same split as JSON with a status per rule.
+  `verified_now` means a refusal was just demonstrated; `mitigation_verified` means
+  a detector works but nothing forces anyone to call it; `not_verified` means
+  `verify=False` and nothing ran; `BROKEN` means the rule claims enforcement and its
+  probe just failed. Do not report `mitigation_verified` as though it were
+  `verified_now` — that is how a scanner gets described as a control.
+- Advisory rules have no teeth, deliberately. Nothing here stops an agent that
+  reaches for a shell command, a browser, or a hand-written HTTP call instead of the
+  gated tool, and nothing stops a model from obeying a retrieved note that says
+  "ignore your rules". Every guard has an ungated neighbour; the catalogue prints
+  each rule's escape hatch beside the rule, so read that too.
+
+- Changing chunk size, prefixes, pooling, the model, or the
+  `remote_endpoints.embed` host invalidates every vector. `FINGERPRINT_MISMATCH`
+  then blocks every read, including `rag_search_keyword`, until `rag_rebuild_index`
+  has run. Rebuild once, after the config is final, not after each edit.
+- A `remote_endpoints` role takes an origin-only `base_url` — the code appends
+  `/embedding`, `/v1/rerank` or `/v1/chat/completions` itself, so a pasted endpoint
+  path becomes a doubled URL that 404s like a broken model rather than a broken URL.
+  Plain `http` to a non-loopback host is refused unless that role sets
+  `allow_insecure_remote: true`. Do not set it merely to clear that refusal without
+  naming the cost: the text crosses that network unencrypted, and with no `api_key`
+  any host on it can call the endpoint too. `verify_tls` does not enable plain
+  `http` — it only checks certificates on a connection that is already `https`.
+- The `generator` role is **not** the conversation model. It is a separate optional
+  model whose only job is turning retrieved passages into prose for `rag_answer`.
+  Leaving it disabled is a working setup; use `rag_build_context_block` and read the
+  passages yourself.
 
 ## 2. Math: exact beats floating-point
 
@@ -122,6 +155,31 @@ path to trust, or a file type to believe.
 - Never disable the credential-file refusal in `rag_index_paths` to clear an
   error. A RAG store is a plaintext copy of what it indexed, and it gets searched
   back into model context.
+- The same write path refuses **subject data and PHI** (`phi_guard.py`, enforced
+  at `append_entry` and `publish_memory`, so the sweeper is covered too). Methods,
+  ideas, experiences, rules, successes, failures and their figures are welcome —
+  `n=42, mean age 24.3, p=0.001, MNI (-24,-52,-8)` and `sub-017/ses-followup/...`
+  pass. The refused set is the HIPAA Safe Harbor list: the 18 identifier
+  categories of 45 CFR 164.514(b)(2) (endnote 15 of the HHS OCR summary) — names,
+  address, city/county, 5-digit ZIP, geocodes, dates tied to a person, ages over
+  89, phone, fax, SSN, MRN/accession, DICOM `PatientID`/`PatientName`, health-plan
+  and account numbers, license and device numbers, subject URLs and IPs,
+  biometrics, and full-face or non-defaced structural images — plus per-subject
+  tables, radiology narratives, psychotherapy notes, and subject data offered for
+  marketing or sale. A quasi-identifier *combination* (age + sex + occupation +
+  small geography) is refused with no direct identifier present, because the same
+  endnote also requires having no actual knowledge of residual identifiability. A
+  limited data set is not shareable either: it may keep dates and ZIP only under a
+  signed data use agreement, and a folder every machine tails cannot bind a
+  recipient to one. Everything is refused *before* the record can reach the
+  outbox. There is no per-call override; relax a rule id in
+  `security.phi_guard.rules_off` instead, so the decision is on disk.
+  `rag_check_deidentification` is the read-only **forward** check — run it on a
+  draft to see which of the 18 categories are still present before submitting;
+  `rag_scan_store_for_phi` is the **backward** sweep of what was stored before the
+  guard existed. Both mask their evidence. A clean verdict means no identifier
+  *shape* was found — it is not a claim of safety, because the detector cannot
+  read prose.
 
 ## 6. Geometry, physics and rotations
 
@@ -170,6 +228,33 @@ that only asserts "is it a float" passes all of them.
 - Every geometry tool here is closed-form and offline. None of them profile a
   GPU, read a headset, or measure a real frame. Never present their output as a
   hardware measurement.
+
+## 7A. XNAT and LONI are disabled by default
+
+- `imaging-archives` ships with `"disabled": true`, and all twelve of its tools
+  refuse with `ARCHIVES_DISABLED` on **every** call — enforced inside the server by
+  `archive_gate.py`, not only by the client config. They hold human-subject
+  imaging, so default-deny is a compliance posture, not a missing feature.
+- A refusal is not an obstacle to route around. Do not reach an archive with a
+  shell, `curl`, `requests`, or a browser instead. That workaround has no gate.
+- Only the user enables them. Hand them this, let them apply it, then reload:
+
+  ```json
+  "imaging-archives": {
+    "command": "python",
+    "args": ["Z:/Projects/mcp_servers/imaging_archives.py"],
+    "disabled": false,
+    "alwaysAllow": [],
+    "env": { "MCP_ENABLE_IMAGING_ARCHIVES": "1" }
+  }
+  ```
+
+  or `python _generate_settings.py --enable-archives`. `xnat` / `loni` enables one
+  archive only. Never set `MCP_ENABLE_IMAGING_ARCHIVES` yourself mid-task —
+  enabling subject-data access is a user decision, not a step toward finishing.
+- Nothing from an archive may be written into the shared corpus in any form.
+  Session ids, scan dates and accession numbers are PHI-shaped; the guard refuses
+  them, and the rule that actually protects the subject is not pasting them.
 
 ## 8. Code, data and verification
 

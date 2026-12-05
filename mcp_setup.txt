@@ -116,13 +116,46 @@ bite, in this order: the generated file must be copied to the live path above, a
 then Cline must be reloaded. The live file is not re-read live, and reloading without
 installing is a no-op that looks exactly like a reload that failed to work.
 
-Section 4 advises leaving imaging-archives out until the archive vaults exist. That
-is a preference rather than a requirement: the server starts fine with no vault, and
-its twelve archive tools refuse cleanly instead of reaching the network, which
-_smoke_run.py asserts as the expected behaviour. Both shapes are therefore
-supported. The default writes all eighteen servers; add --no-archives to write
-seventeen. The verification gate accepts either, because which one you want is your
-call, and rejects anything else -- so a hand-edited file is still caught.
+imaging-archives is DISABLED BY DEFAULT, and that is a compliance decision rather
+than a preference. XNAT and LONI hold human-subject imaging, and the rest of this
+workspace is built on keeping subject-level data out of a corpus that every machine
+tails (clinerules.txt sections 8 and 15). The server is still registered, still
+starts, and its twelve tools are still documented -- they are just unreachable
+until a machine asks for them.
+
+Two layers enforce that, because one is not enough:
+
+  * `"disabled": true` here keeps the tools out of the model's context in the first
+    place, so an agent is never tempted by a tool it should not have.
+  * `archive_gate.py` refuses on every call inside the server. The settings flag
+    binds one client's launch; it says nothing about a server started by hand, by a
+    test harness, by the open-webui settings file, or by a client that reads the
+    server directly. A guard that lives in one client's config guards one client.
+
+To turn them back on for one machine, run:
+
+    python _generate_settings.py --enable-archives
+
+or add the env block by hand. The value is what the server reads:
+
+    "imaging-archives": {
+      "command": "python",
+      "args": ["Z:/Projects/mcp_servers/imaging_archives.py"],
+      "disabled": false,
+      "alwaysAllow": [],
+      "env": {"MCP_ENABLE_IMAGING_ARCHIVES": "1"}
+    }
+
+Use "xnat" or "loni" instead of "1" to enable only one archive. Then copy the
+generated file to the live path above and reload the client -- the env block is read
+when the server is spawned, so an edit changes nothing until a new process inherits
+it. `--no-archives` still writes the seventeen-server file for a machine that has no
+vault at all, and the gate accepts all three states (absent / disabled / enabled)
+while rejecting an entry that contradicts itself: `disabled: true` alongside the
+opt-in reads as off and behaves as on, and `disabled: false` with no opt-in leaves
+nothing in the file recording that anyone chose live archive access. The documented
+block above always shows the safe default, because it is the block every new
+checkout copies.
 
 Or copy the block into Cline's own mcp_settings.json. The command below is just
 "python", which
@@ -223,7 +256,7 @@ The script paths in "args" stay absolute either way.
       "args": [
         "Z:/Projects/mcp_servers/imaging_archives.py"
       ],
-      "disabled": false,
+      "disabled": true,
       "alwaysAllow": []
     },
     "environment": {
@@ -371,9 +404,82 @@ pretending to have run:
                                     a surface
 
 
-6. VERIFY THE INSTALL
+6. RUN THE RAG MODELS ON ANOTHER MACHINE (OPTIONAL)
 
-Run the one gate; it runs the twenty-two checks below and prints a single summary:
+rag-tools needs a model for three jobs, and each one is a separate switch in
+rag_config.json under remote_endpoints. That block is optional and is absent from
+the config that ships with a fresh clone -- add it yourself; everything runs on a
+local llama-server without it. The three fail independently, so treat them
+as three settings rather than as one "is RAG on" switch:
+
+    embed      Turns text into a list of 768 numbers (a "vector") so that
+               texts with similar meaning land near each other. Without this
+               there is no search at all.
+    rerank     Re-reads the top results against your question and puts the
+               best one first. Optional: search still works without it, the
+               ordering is just less good.
+    generator  Writes a paragraph answer out of the passages that were found.
+               Optional, and NOT the model you are talking to -- it is a
+               second model used only by rag_answer. Leaving it disabled is
+               the normal setup: rag_answer then returns
+               GENERATOR_NOT_CONFIGURED and you use rag_build_context_block
+               and read the passages yourself.
+
+Pointing a role at another machine replaces the local llama-server for that
+role. It never runs both.
+
+base_url is an address, not a full path: scheme, host and port only.
+
+    "embed": { "enabled": true, "base_url": "http://gpu-box:8081" }
+
+(gpu-box is a placeholder for your own host name or address -- do not commit
+the real one if the repo is public.)
+
+The code appends llama.cpp's fixed endpoint name itself -- /embedding for
+embed, /v1/rerank for rerank, /v1/chat/completions for generator. Pasting the
+whole URL you see in a browser used to build a doubled path such as
+/v1/embeddings/embedding, which fails with a 404 that reads like a broken
+model rather than a broken URL. A pasted endpoint path is now stripped and
+reported as a warning; a prefix that is not an endpoint name, such as a
+reverse proxy mounted at /rag, is kept.
+
+Plain http to another machine is refused unless that role opts out in writing:
+
+    "allow_insecure_remote": true
+
+The refusal exists because the text crosses the network. embed sends every
+chunk it indexes, and rerank sends whole candidate passages rather than just
+your question. The flag is the supported way to use a llama-server on a
+trusted home or lab network without setting up a certificate. What it costs:
+anything else on that network can read what is sent, and if the endpoint has
+no api_key anything on that network can also call it. rag_validate_config
+prints "TRAFFIC IS IN THE CLEAR" for a role while the flag is on, so the
+decision stays visible. It must be exactly true -- "false" written as text
+does not disable it, the same rule enabled follows. verify_tls is a different
+setting and does not enable plain http; it only controls certificate checking
+on a connection that is already https.
+
+After changing which machine does the embedding, rebuild the index once.
+Search compares the vector for your question against stored vectors, and
+vectors from different models or settings are not comparable -- the way a
+measurement in inches is not comparable with one in centimetres. rag-tools
+records a "fingerprint" (a hash of the model file, the text prefixes and the
+pooling method) and refuses to rank at all while it disagrees:
+
+    rag_validate_config     fix everything it reports, first
+    rag_rebuild_index       once, after the config is final
+    rag_health_check        fingerprint_problem should then be null
+
+Rebuild after you finish editing rather than after every small change: it
+re-embeds every chunk, which took about a minute for 1,582 chunks on a GPU.
+FINGERPRINT_MISMATCH blocks rag_search_keyword too, even though keyword
+search never uses a vector -- the store declines to answer while it knows its
+own numbers are stale, which is the safe behaviour but looks like a bug.
+
+
+7. VERIFY THE INSTALL
+
+Run the one gate; it runs the twenty-four checks below and prints a single summary:
 
     python _verify_all.py
 
@@ -385,7 +491,7 @@ a gate having failed, and the last gate line tells you where it stopped. Before
 streaming, an interrupted run left either nothing or the previous run's report, and
 both read as a failure.
 
-The twenty-two checks it wraps:
+The twenty-four checks it wraps:
 
     python _check_rules.py       fails if clinerules.txt names a tool that is
                                  not registered
@@ -600,6 +706,61 @@ The twenty-two checks it wraps:
                                    marker -- without that, "it timed out" would
                                    prove nothing about whether code ran.
 
+    python _check_phi_wiring.py      proves the PHI guard is wired into every path
+                                   that can reach the shared corpus, rather than
+                                   merely existing in the tree. policy_guard.py is
+                                   the precedent that forced this: implemented,
+                                   tested, imported by nothing, so it protected
+                                   nothing and every call still returned success.
+                                   It asserts rag_tools binds phi_guard and that
+                                   append_entry, publish_memory AND the outbox
+                                   drain each call it; that a refusal writes
+                                   neither a shard nor a queued record, because a
+                                   queued PHI record is a disclosure deferred to
+                                   the next sync rather than a prevented one; and
+                                   that a record already sitting in the outbox --
+                                   written before the guard existed -- is blocked
+                                   on delivery instead of shipped to every
+                                   contributor. The clean half is asserted too: a
+                                   methods sentence still writes, and a clean
+                                   queued record still drains, so the guard cannot
+                                   quietly become a queue blocker. Relaxation is
+                                   asserted to be configuration-only: no
+                                   append_entry parameter may turn a rule off.
+
+    python _check_archives_disabled.py
+                                   proves the twelve XNAT/LONI tools refuse to run
+                                   unless the operator opted in, with no session
+                                   opened, and that the opt-in is absent from every
+                                   settings file on this machine. A default that
+                                   nothing checks is a default that drifts.
+
+    python _check_remote_models.py proves a RAG model role can be served from
+                                   another machine without that becoming an open
+                                   network door: a malformed endpoint is refused,
+                                   base_url is normalised to an origin so a pasted
+                                   /v1/embeddings cannot double the path, cleartext
+                                   is refused by default and accepted only under
+                                   allow_insecure_remote (which must be exactly
+                                   true, and moves its sibling checks to warnings),
+                                   an unauthenticated off-loopback endpoint is an
+                                   error while loopback is only a warning, and a
+                                   bearer token appears in no report. The live half
+                                   serves an embed role from a loopback stand-in
+                                   with Popen rigged to raise, so a quiet fallback
+                                   to a local server fails instead of passing.
+
+    python _check_rag_rules.py     proves the rule catalogue in rag_rules.py claims
+                                   no more than the code does: every refusal marker
+                                   it names must exist in the module it cites, every
+                                   enforced_by reference must resolve to a real
+                                   function, and every code-enforced rule must
+                                   actually refuse when probed. Four markers that no
+                                   code can ever return were found this way, where
+                                   the real codes differ -- a catalogue naming a
+                                   refusal that does not exist reads like a
+                                   guarantee, which is worse than no catalogue.
+
     python _check_dangerous_primitives.py
                                    the permanent form of the dangerous-primitive
                                    audit. Reads syntax, not text: eval/exec/
@@ -722,7 +883,7 @@ The twenty-two checks it wraps:
                                    live servers; run it after any server edit,
                                    then re-run _check_rules.py
 
-CURRENT STATE OF THE SUITE, STATED HONESTLY. All twenty-two gate scripts are present
+CURRENT STATE OF THE SUITE, STATED HONESTLY. All twenty-four gate scripts are present
 and run. Five of them -- _pin_test.py, _cap_test.py, _stream_test.py,
 _check_paper_math.py and _smoke_run.py -- were absent for most of this project's life
 and were written from the requirement each description states, not recovered, so what
@@ -734,7 +895,7 @@ just a pass count.
 The [MISSING] mechanism is not decorative now that nothing is missing. _verify_all.py
 runs an absent script as [MISSING], that counts against the verdict, and a run with
 missing>0 is NOT a clean suite however many gates passed -- the trailer prints
-missing=N and verdict=FAIL. Do not read nineteen green lines as twenty-two green ones.
+missing=N and verdict=FAIL. Do not read nineteen green lines as twenty-four green ones.
 If a gate script is ever deleted again, the property it owned simply stops being
 checked, and the strongest claim from such a run is that nothing failed among the gates
 that executed.
@@ -966,7 +1127,7 @@ there. 6to4 and Teredo need no entry: is_private already rejects them, which
 matters because 6to4 embeds an IPv4 address, so 2002:7f00:1:: *is* 127.0.0.1.
 
 
-7. SMOKE TEST PROMPT FOR CLINE
+8. SMOKE TEST PROMPT FOR CLINE
 
 "I have a paper at ./sample_paper.pdf. Parse it with parse_academic_paper, read
 back the Markdown it writes in slices, then use search_the_web to find

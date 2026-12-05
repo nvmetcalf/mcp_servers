@@ -118,7 +118,7 @@ server name tell you what kind of answer to expect:
 - Use `editor` for diffs, insertions, and new files instead of echoing content
   through a shell.
 - After changing code, verify it by running it with `run_commands`. The single
-  entry point for these servers is `python _verify_all.py`, which runs twenty
+  entry point for these servers is `python _verify_all.py`, which runs twenty-four
   gates over eighteen servers. Two gates from the parent project are absent
   here: `_smoke_run.py` (per-tool contract coverage) and
   `_check_gate_inventory.py` both resolve a sibling project that is not part of
@@ -133,7 +133,10 @@ server name tell you what kind of answer to expect:
   address it validated, and that its byte cap stops the download rather than
   slicing it afterwards; that the paper downloader streams to disk instead of
   buffering; that caller-supplied code is gated before it runs; that an opt-in
-  package import cannot wedge the server; that no dangerous primitive
+  package import cannot wedge the server; that the PHI guard is genuinely wired
+  into every path that can reach the shared corpus, the outbox drain included,
+  and that a refusal leaves neither a shard nor a queued record behind; that no
+  dangerous primitive
   (`eval`, `subprocess(shell=True)`, `pickle`, `extractall`, ...) appears without a
   named, reasoned sanction; that the docs list exactly the gates that run; that no
   registered tool is a stub or truncates a result without saying so; that all
@@ -267,7 +270,31 @@ Everything disposable lives in `_scratch/`. Nothing outside it is disposable.
 - Cite the URL or DOI a tool actually returned. Never cite a source you did not
   retrieve.
 
-### 8. XNAT AND LONI ARCHIVE ACCESS
+### 8. XNAT AND LONI ARCHIVE ACCESS — DISABLED BY DEFAULT
+
+- **These tools are off.** `imaging-archives` is registered with `"disabled": true`
+  and every one of its twelve tools refuses with `ARCHIVES_DISABLED` on every call,
+  enforced inside the server by `archive_gate.py`. XNAT and LONI hold human-subject
+  imaging, and default-deny is the same posture as the PHI guard: a download cannot
+  be un-sent, and a warning puts the decision on whoever is in the most hurry.
+- **Do not try to reach an archive another way.** A refusal here is not an obstacle
+  to route around with a shell, `curl`, `requests`, or a browser. That is the exact
+  workaround this gate exists to close, and it has no gate of its own.
+- **Only the user can turn them on.** If they ask, hand them this and let them apply
+  it themselves, then reload the client:
+
+      "imaging-archives": {
+        "command": "python",
+        "args": ["Z:/Projects/mcp_servers/imaging_archives.py"],
+        "disabled": false,
+        "alwaysAllow": [],
+        "env": {"MCP_ENABLE_IMAGING_ARCHIVES": "1"}
+      }
+
+  Or `python _generate_settings.py --enable-archives`. The value `xnat` or `loni`
+  enables one archive instead of both. Never set that variable yourself as part of a
+  task: enabling archive access is a user decision, not a step toward finishing one.
+- If the tools are enabled on this machine, the rest of this section applies:
 - Credentials come from a local Fernet vault, never from chat. XNAT needs
   `~/.xnat_key.key` plus `~/.mcp_xnat_vault.enc` holding `base_url`, `username`
   and `password`. LONI needs `~/.mcp_loni_vault.enc` holding `username` and
@@ -287,6 +314,10 @@ Everything disposable lives in `_scratch/`. Nothing outside it is disposable.
 - Verify every transfer: `xnat_verify_resource_integrity` or
   `loni_extract_and_verify_package`. Both report byte sizes and SHA-256, and
   both report a failed verification as a failure.
+- Nothing pulled from an archive may be written into the shared corpus, in any
+  form. Subject identifiers, session ids, scan dates and accession numbers are
+  PHI-shaped and the guard will refuse them; the rule that actually protects the
+  subject is not pasting them in the first place.
 
 ### 9. NEUROIMAGING AND MATH
 - `convert_mni152_to_surface_fsaverage` and `query_atlas_labels_from_coordinates`
@@ -472,23 +503,129 @@ making the two calls below.
 - Indexing refuses credential files by name and reports every refusal. Never
   disable that to clear an error. A RAG store is a plaintext copy of what it
   indexed, and it gets searched back into model context.
+- The same write path refuses **subject data and PHI**. `phi_guard.py` runs at the
+  two shard chokepoints, so `rag_index_text`, `rag_contribute_note`,
+  `rag_memory_put`, `rag_index_paths`, `rag_index_url` and the background sweeper
+  are all covered, and a refused record is refused *before* it can reach the
+  outbox -- a queued PHI record would still be delivered to every contributor on
+  the next sync. Knowledge is welcome: methods, decisions, ideas, experiences,
+  rules, successes, failures, and their figures. `n=42, mean age 24.3, p=0.001,
+  MNI (-24,-52,-8)`, `sub-017/ses-followup/anat/...` and `docref://<sha256>` all
+  pass. Refused is the HIPAA Privacy Rule Safe Harbor list -- the 18 identifier
+  categories of 45 CFR 164.514(b)(2), endnote 15 of the HHS OCR summary of the
+  Rule: names, street address, city or county, 5-digit ZIP, geocodes, dates
+  directly related to a person, ages over 89, telephone, fax, SSN, MRN and
+  accession numbers, `PatientID`/`PatientName` and other DICOM identity headers,
+  health-plan beneficiary and account numbers, license and certificate numbers,
+  vehicle and device identifiers, subject URLs and IP addresses, biometric
+  templates, and full-face or non-defaced structural images that permit facial
+  reconstruction. Also refused: per-subject tables, HGVS variants, radiology
+  Findings/Impression narratives, psychotherapy notes (which need authorization
+  even for treatment, payment and operations, so no permitted-use theory carries
+  them to a share), and any offer of subject data for marketing or remuneration.
+- A combination of quasi-identifiers is refused on its own, without any direct
+  identifier present. The same endnote that lists the identifiers also requires
+  having **no actual knowledge** that the residual information could identify
+  someone, and that is a property of the combination: age + sex + occupation + a
+  small geography identifies a person in a small town while containing none of
+  the eighteen. `phi_guard` checks the classes together for this reason.
+- A **limited data set** is not shareable here either, even though it is a lawful
+  research artefact. It may retain dates and town/city/State/ZIP only where the
+  recipient signs a data use agreement; this share is a folder every machine
+  tails, so no recipient can be bound to one and only fully de-identified text
+  may be published.
+- A refusal is not an obstacle to route around and there is **no per-call
+  override**, deliberately. If a rule is genuinely wrong for a legitimate use,
+  disable that rule id in `security.phi_guard.rules_off` so the decision is on
+  disk, then run `rag_scan_store_for_phi` to see what it had been catching. This
+  matters more here than anywhere else in the workspace: the XNAT and LONI clients
+  download real subject scans and real session metadata, and the corpus is shared
+  in plaintext with every contributor and re-searched into future conversations.
+- `rag_check_deidentification` is the **forward** half: run it on a draft before
+  `rag_contribute_note` or `rag_memory_put` and it reports which of the 18
+  categories are still present, so a note gets cleaned instead of being
+  discovered one refusal at a time. `rag_scan_store_for_phi` is the **backward**
+  half -- the guard only protects writes made after it existed, so records
+  published earlier went in unguarded. Both are read-only and mask their
+  evidence: echoing a matched value would copy the PHI into the tool result and
+  then into context, which is the very leak the tool exists to find.
+- Because the detector matches shapes and cannot read intent, **it cannot tell a
+  quoted example from a disclosure.** A note explaining the guard that quotes a
+  family member's diagnosis as its example is refused exactly as a note containing
+  a real one would be -- and that refusal is correct behaviour, not a bug to work
+  around. Write the shape, not an instance: say *a condition stated alongside a
+  family relationship*, and not the sentence itself. This bullet is worded that way
+  on purpose, because this file is itself indexed into the corpus. The same rule
+  applies to rule descriptions and docstrings, and `phi_guard.selftest()` now fails
+  if any rule description contains an identifier-shaped literal -- the guard's own
+  example text reaching every refusal makes an automated leak check worthless.
+- A clean verdict means no identifier *shape* was found. It is not a claim of
+  safety: the detector cannot read prose, and a narrative description of an
+  identifiable person is invisible to it. The rule that protects subjects is not
+  pasting their data at all.
 - `rag_clear_store` requires the literal word ERASE, and with local_only=false it
   also deletes this machine's own shards, which destroys anything published that
   nobody else has tailed yet.
-- After changing chunk size, prefixes, pooling or the model, run
-  `rag_rebuild_index` and then `rag_evaluate_retrieval`. A fingerprint mismatch
-  is a hard error rather than something to search through: vectors from two
-  configurations are not comparable, and querying a mismatched store returns a
-  ranked list that is quietly worse instead of failing.
+- After changing chunk size, prefixes, pooling, the model, or the
+  `remote_endpoints.embed` host, run `rag_rebuild_index` and then
+  `rag_evaluate_retrieval`. A fingerprint mismatch is a hard error rather than
+  something to search through: vectors from two configurations are not
+  comparable, and querying a mismatched store returns a ranked list that is
+  quietly worse instead of failing. It blocks `rag_search_keyword` too, even
+  though that path never uses a vector. Rebuild once, after the config is
+  final, not after each edit.
 - Retrieval quality here is unmeasured until a labelled query set exists.
   `rag_evaluate_retrieval` reports NOT_CONFIGURED rather than inventing a score,
   so never describe a chunking or fusion change as an improvement without it.
 - `rag_answer` refuses while no generator model is configured, because the
   embedding model is encoder-only and cannot produce tokens. Use
   `rag_build_context_block` and reason over the block yourself rather than
-  retrying the refusal.
+  retrying the refusal. The generator is a separate optional model and never
+  the conversation model; leaving it disabled is a working setup.
+- A `remote_endpoints` role takes an origin-only `base_url` -- scheme, host and
+  port only, because the code appends `/embedding`, `/v1/rerank` or
+  `/v1/chat/completions` itself. Plain `http` to a non-loopback host is refused
+  unless that role sets `allow_insecure_remote: true`. Do not set that flag
+  just to clear the error without naming what it costs: the text crosses that
+  network unencrypted, and with no `api_key` any host on it can call the
+  endpoint. `verify_tls` does not enable plain `http`.
 - A search that returns nothing is a valid answer. Do not widen top_k past 20 to
   manufacture hits, and do not re-run one query with new wording more than once.
+
+**What is actually enforced, as opposed to written down.** `rag_workspace_rules()`
+lists every guardrail in this workspace labelled by what holds it up, and
+`rag_guardrail_notes()` returns the same thing per rule as JSON with a live status.
+Ask before trusting a guarantee here, because three very different things get
+called a "rule":
+
+- `code` -- something in code refuses the call. `verified_now` means that refusal
+  was just demonstrated by a probe in this call.
+- `gate` -- a checkable property the verification suite confirms at verification
+  time, not at call time. Nothing stops a bad call between two runs.
+- `advisory` -- prose, binding only on an agent that chooses to follow it. There is
+  no mechanism, and `status: advisory` says so rather than hiding it.
+
+The statuses are the part worth reading. `verified_now` means a refusal was just
+demonstrated. `mitigation_verified` means a detector works but nothing forces
+anyone to use it -- a scanner is not a control, and collapsing these two is how a
+`content_safety` scan ends up described as an enforced boundary. `not_verified`
+means `verify=False` and nothing ran, so it is a declaration and not a measurement.
+`BROKEN` means the rule claims enforcement and its probe just failed, which is the
+only status in the list that should stop you.
+
+- `rag_health_check` carries `guardrails` counts only and runs no probes, so it
+  stays cheaper than the thing it reports on. Use `rag_guardrail_notes()` when you
+  want the statuses re-measured, and expect it to cost more.
+- Passing `enforcement` is a filter, and a misspelling returns `INPUT_ERROR` naming
+  the bad value rather than an empty list. An empty list that means "your spelling
+  was wrong" is indistinguishable from "no rules of that kind exist", and the two
+  call for opposite actions.
+- Advisory rules are not guarantees, and the largest one is uncloseable: nothing
+  here can stop an agent that reads a retrieved note saying "ignore your rules"
+  from obeying it, or one that reaches for `run_commands`, a browser, or a
+  hand-written HTTP call instead of the gated tool. Every guard in this workspace
+  has an ungated neighbour, which is why the catalogue prints each rule's escape
+  hatch next to the rule.
 
 ### 13. GAME PHYSICS, ROTATIONS AND NUMERICAL DRIFT
 

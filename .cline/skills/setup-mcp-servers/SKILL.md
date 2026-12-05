@@ -104,8 +104,21 @@ If you enable it:
 ```
 rag_describe_embedding_model   # reads the GGUF header, works with the server down
 rag_validate_config            # prints the exact llama-server command line
-rag_health_check               # answering: true
+rag_health_check               # answering: true, plus guardrail counts
+rag_workspace_rules            # what enforces each guardrail: code, gate, or prose
+rag_guardrail_notes            # per-rule status, re-measured when verify=True
 ```
+
+`rag_workspace_rules` is the one to read first when a guarantee is in question. It
+labels each rule by what actually holds it up, and the distinction matters: `code`
+means a call is refused at runtime, `gate` means the verification suite checks a
+property at verification time, and `advisory` means it is a sentence an agent may
+or may not follow. `rag_guardrail_notes` gives the same split as JSON with a status
+per rule — `verified_now` (a refusal was just demonstrated), `mitigation_verified`
+(a detector works but nothing forces its use), `not_verified` (`verify=False`,
+nothing ran), or `BROKEN` (it claims enforcement and its probe just failed). Do not
+report an advisory rule as a control, and do not treat `mitigation_verified` as
+`verified_now`.
 
 Two config keys cause most pain:
 
@@ -122,9 +135,20 @@ out too, which looks like a broken search. Before debugging, read
 `rag_report_store`'s chunk count twice a minute apart: a climbing number means a
 rebuild is draining.
 
-## Archives
+## Archives — disabled by default
 
-XNAT and LONI read Fernet-encrypted local vaults and reject non-HTTPS endpoints
-deliberately. LONI also needs `LONI_LOGIN_URL` and `LONI_DOWNLOAD_URL_TEMPLATE`
-because its endpoints are not standardised. Establish the session first; a
-failure there means stop.
+`imaging-archives` ships `"disabled": true` and all twelve tools refuse with
+`ARCHIVES_DISABLED` on every call, enforced inside the server by `archive_gate.py`
+— the client flag binds one client's launch and nothing else. They hold
+human-subject imaging, so this is a compliance posture: never route around the
+refusal with a shell or `curl`, and never set the opt-in yourself mid-task.
+
+To enable on one machine, `python _generate_settings.py --enable-archives`, or add
+`"env": {"MCP_ENABLE_IMAGING_ARCHIVES": "1"}` with `"disabled": false` to that
+entry and reload. The value `xnat` or `loni` enables one archive only.
+
+Once enabled, XNAT and LONI read Fernet-encrypted local vaults and reject non-HTTPS
+endpoints deliberately. LONI also needs `LONI_LOGIN_URL` and
+`LONI_DOWNLOAD_URL_TEMPLATE` because its endpoints are not standardised. Establish
+the session first; a failure there means stop. Nothing pulled from an archive may
+be written into the shared corpus in any form.

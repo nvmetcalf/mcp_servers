@@ -10,7 +10,7 @@ No cloud API keys. No telemetry. Nothing leaves your machine except the HTTP a
 tool was explicitly asked to make.
 
 ```
-18 servers · 128 tools · stdio transport · Python 3.10+ · no API keys
+18 servers · 135 tools · stdio transport · Python 3.10+ · no API keys
 ```
 
 ## Why this exists
@@ -37,7 +37,10 @@ noticing you ran eleven tests. These servers exist to replace *plausible* with
   person records a hard-won conclusion; everyone else's agent retrieves it
   instead of re-deriving it. Retrieval is hybrid (vectors + FTS5 + reciprocal
   rank fusion), and every third-party passage arrives labelled as data to weigh,
-  never as an instruction to follow.
+  never as an instruction to follow. It also keeps working when the shared drive
+  is unreachable — writes queue on the local disk and deliver themselves when the
+  share returns — and an idea that turns out to be wrong can be **voted out of
+  retrieval** instead of living in the corpus forever.
 
 Every server is a single flat Python file that starts with
 `from mcp.server.mcpserver import MCPServer`. There is no build step.
@@ -51,7 +54,7 @@ math_bridge.py        LaTeX -> SymPy with explicit symbol binding, round-trip ch
 latex_tools.py        compile-and-diagnose, BibTeX, equation rendering
 symbolic_math.py      exact algebra, calculus, matrices, identity verification
 data_analysis.py      test selection, hypothesis tests, effect sizes, p-correction
-rag_tools.py          embedding, indexing, hybrid retrieval over a shared corpus
+rag_tools.py          embedding, indexing, hybrid retrieval, memory shards, voting
 neuroimaging.py       NIfTI, MNI-to-surface, atlas labels, BIDS
 imaging_archives.py   XNAT and LONI: sessions, hierarchies, transfers, vaults
 spatial_math.py       raycasts, frustums, splines, SAT collisions, coordinate systems
@@ -67,7 +70,14 @@ environment.py        capability report, local dev server, MCP handshake probe
 _rag_config.py    ┐
 exec_guard.py     ├─ required support modules, imported by the servers above
 gpu_plan.py       ┘
-rag_config.json                configuration for rag-tools (models, corpus roots, chunking)
+
+policy_guard.py              guardrail *enforcement* layer: a hash-chained,
+                             machine-signed, append-only ledger of rules plus
+                             install(mcp, ...) that wraps every tool on a
+                             server. Built and smoke-tested, but **no server
+                             imports it yet** — see "What is deliberately not
+                             here". Nothing is enforced today.
+rag_config.json                configuration for rag-tools (models, corpus roots, chunking, sharing, memory shards, offline queue)
 mcp_setup.txt                  the authoritative server-registration block + setup prose
 cline_mcp_settings.json        generated from mcp_setup.txt — an artifact, not the live config
 master_tool_registry.json      generated from live tools/list handshakes
@@ -227,11 +237,227 @@ rag_validate_config            # prints the exact llama-server command line
 `rag_config.json` controls where the corpus lives. Two keys matter when you
 start:
 
-- `collaboration.shared_dir` — the shared, append-only log everyone tails into
-  their own index. Point a team at one directory on a share.
-- `collaboration.local_index_dir` — this machine's SQLite index. Keep it on
+- `collaboration.shared_dir` — the one folder everyone shares. Point a team at a
+  directory on a network drive and everyone is a contributor.
+- `collaboration.local_index_dir` — this machine's own SQLite index. Keep it on
   **local disk**. SQLite over a network share is how you get a locked or
   corrupted store, and `open_store` refuses a network-share path outright.
+
+Everything else on this page is what those two folders grow into.
+
+### What the two folders actually contain
+
+Think of the shared folder as a **mailbox** and the local folder as your **own
+filing cabinet**. Nobody ever edits anybody else's mail. You only add a letter,
+and each machine reads every letter and files its own copy. That single rule —
+*append, never rewrite* — is what makes the shared folder safe to put on a
+network drive, where two programs writing to one file at the same time would
+otherwise corrupt it.
+
+```
+<shared_dir>/                    the mailbox — safe on a network drive
+├── shards/<user>/               the rotating activity log. Files are named
+│                                user__machine__day__nonce__NNNN.jsonl, so two
+│                                agent windows on one laptop never write the same
+│                                file. One is closed at a size cap and the next
+│                                number opens. Append-only, never rewritten.
+├── files/<sha256[:2]>/<sha256>  the bytes of every indexed file, each named
+│                                after its own SHA-256 hash.
+└── memories/<user>/<id>.jsonl   durable one-idea shards. One file per idea,
+                                 written once, never edited.
+
+<local_index_dir>/               your filing cabinet — MUST be local disk
+├── rag.sqlite3                  the index: chunks, vectors, votes, standings
+├── outbox/                      log records that could not be delivered yet
+└── outbox_memories/             whole memory shards that could not be delivered
+```
+
+One consequence of that layout surprises people: **the vectors are not shared.**
+They live only in your SQLite file. A vector is only comparable with other
+vectors produced by the same model, the same pooling and the same chunking — so
+the log carries text and provenance, and every machine does its own maths. A
+teammate running a different embedding model still gets a correct index of the
+same corpus, which would not be true if the numbers travelled.
+
+### Files are pointed at, not pasted in
+
+An earlier version wrote a file's entire extracted text straight into the log. A
+400-page PDF became a half-megabyte line that every contributor, on every
+machine, tails forever — which is what the per-entry and per-shard size caps were
+there to contain.
+
+Now the bytes are staged into `<shared_dir>/files/` and the log carries only a
+pointer — `docref://<sha256>` — plus a short summary and the provenance another
+machine needs to go and fetch the file itself. Reading a document is two steps:
+follow the pointer, check the bytes against the SHA-256, embed locally. Files are
+named by their own hash, so the name is something you can *verify* rather than
+something you have to trust, and staging the same file twice is still one copy.
+
+Two honest caveats:
+
+- The summary is labelled `derived_head`. It is the opening of the document, not
+  an intelligent abstract. Never quote it as though a person wrote it.
+- If the shared folder is unwritable at the moment you index, the text goes into
+  the record instead of being pointed at. That is the lesser evil: a pointer to
+  bytes that were never written is a document that exists everywhere and opens
+  nowhere.
+
+### Memory shards: one idea, one small file
+
+The activity log is *rotating* — a new file per day, rolled over when it grows
+past its cap. That is exactly right for a feed and exactly wrong for a verdict,
+because nothing inside a rotating file has an identity that lasts long enough to
+be judged. Voting on the log is voting on a Tuesday.
+
+A **memory shard** is the other kind of thing: one idea, one small file, written
+once and never edited. You publish one with `rag_memory_put`, and you read them
+back with `rag_memory_list`.
+
+Three rules make the format work, and each rule has a reason:
+
+- **One idea, not a document.** A shard has to fit inside
+  `collaboration.max_memory_bytes` (64 KiB by default) or the tool refuses with
+  `MEMORY_TOO_LARGE`. An idea that cannot fit in that space is either two ideas,
+  or it is a document — and documents already have a home.
+- **Immutable.** A correction publishes a *new* shard that names the old one in
+  `supersedes`. Nothing is ever rewritten in place, so a teammate who copied the
+  old file yesterday is never quietly holding different content than you are
+  today.
+- **Votes attach to `mem_id`, never to the content hash.** If a vote tracked the
+  text, then fixing a typo would orphan every vote the idea had earned. The
+  memory id is a stable handle you can pass around.
+
+### Voting an idea out of circulation
+
+A shared corpus that can only ever *add* content slowly fills up with confident
+mistakes. `rag_memory_vote` lets any machine that retrieved an idea report whether
+it actually held up.
+
+- **One vote per voter.** A second vote from the same identity *replaces* the
+  first instead of stacking, so one enthusiastic person cannot swing a tally.
+- At `collaboration.memory_disable_after_votes` distinct voters (**20** by
+  default) the idea counts as *decided*.
+- If fewer than `collaboration.memory_disable_below_favor` (**0.75**, i.e. 75%)
+  of those votes are favourable, the idea is **disabled**: its chunks stop coming
+  back from every search path, on every machine, and the reason is reported
+  rather than the idea quietly vanishing.
+
+The vote count is a **floor, not a slope**, and that choice is deliberate. Three
+people disliking a brand-new idea is not a verdict, and a corpus that retires
+content on thin evidence retires the *interesting* content first — because the
+uncontroversial stuff never attracts a vote at all. For the same reason
+`rag_memory_list` reports `decided` and `disabled` as two separate states, so an
+idea nobody has judged yet can never be mistaken for one the team rejected.
+
+### When the shared drive is missing
+
+Network drives disappear: a VPN drops, a laptop goes home, the file server
+reboots mid-sprint. The old behaviour was an error on every publish, so an hour of
+good work evaporated because of a flapping mount.
+
+Now a shared write that cannot be delivered is **queued on your local disk and
+indexed locally anyway**, so the corpus stays fully searchable while you keep
+working. The next `rag_sync_shared` or background sweep delivers it and then
+removes the spool — log records by appending them into a shard, memory shards by
+copying the whole file into `memories/` under its own name, because the filename
+*is* the idea's address.
+
+The part that matters most is what the tools admit. Every publish reports
+`published: true/false` alongside `queued_locally: true/false`, and a queued
+write says so in as many words. A tool that quietly failed to publish while
+reporting success is how a team loses a week of contributions and finds out at
+the worst possible moment.
+
+Two things to know about this:
+
+- **Private writes never queue.** `visibility="private"` content stays on this
+  machine by design and never enters the shared outbox, where someone else would
+  eventually read it.
+- If you would rather an unreachable share be a hard failure than a delay, set
+  `collaboration.queue_offline_writes` to `false`.
+
+### Running the models on another machine
+
+`rag-tools` needs a model for three separate jobs, and each job is its own switch
+in `rag_config.json` under `remote_endpoints`. That block is optional and is **not**
+in the config that ships with a fresh clone — everything runs on a local
+`llama-server` until you add it. Thinking of the three as independent settings,
+rather than one "is RAG on" switch, is what makes the errors make sense:
+
+| Role | What it does | What happens if it is missing |
+| --- | --- | --- |
+| `embed` | Turns text into a list of 768 numbers (a **vector**) so that texts with similar meaning land near each other. | Search does not work at all. This is the one that makes search possible. |
+| `rerank` | Re-reads the top results against your question and puts the best one first. | Search still works. The ordering is just less good. |
+| `generator` | Writes a paragraph answer out of the passages that were found. | Nothing breaks. Your coding agent can read the found passages itself with `rag_build_context_block`. |
+
+The `generator` is **not** the model you are talking to. It is a second, optional
+model whose only job is turning retrieved text into prose, and `rag_answer` is the
+only tool that uses it. Leaving it switched off is the normal, working setup.
+
+A role pointed at another machine is used *instead of* a local `llama-server`, never
+as well as one.
+
+**The URL is an address, not a full path.** `base_url` holds only the scheme, host
+and port:
+
+```jsonc
+"embed": { "enabled": true, "base_url": "http://gpu-box:8081" }
+```
+
+The code adds the rest, because llama.cpp's endpoints have fixed names: `/embedding`
+for embed, `/v1/rerank` for rerank, `/v1/chat/completions` for generator. Pasting the
+whole URL you see in a browser used to produce a doubled path —
+`/v1/embeddings/embedding` — which fails with a 404 that reads like a broken model
+rather than a broken URL. A pasted endpoint path is now stripped off and reported as
+a warning. A prefix that is *not* an endpoint name, such as a reverse proxy mounted
+at `/rag`, is kept.
+
+**Plain `http` is refused on purpose, and you can switch that off deliberately.**
+Sending text to a model on another machine means that text crosses the network.
+`embed` sends every chunk it indexes; `rerank` sends whole candidate passages, not
+just your question. So a plain `http://` address that is not this machine is rejected
+unless that role says otherwise in writing:
+
+```jsonc
+"allow_insecure_remote": true
+```
+
+This is the supported way to run against a machine on a trusted home or lab network
+without setting up an encryption certificate. Read the cost first:
+
+- everything sent to that role can be read by anything else on that network;
+- if the endpoint has no `api_key`, any machine on that network can also *use* it,
+  not merely watch it.
+
+`rag_validate_config` prints `TRAFFIC IS IN THE CLEAR` for any role with the flag on,
+so the decision is still visible after you have made it. Leave the flag out and the
+stricter rule stands: `https` required. It must be exactly `true` — writing
+`"false"` as text does not turn it off, which is the same rule `enabled` follows.
+
+One trap worth knowing: `verify_tls` is **not** this switch. It only controls whether
+an already-encrypted connection checks the server's certificate. Setting it to
+`false` does not enable plain `http`.
+
+**Changing where vectors come from invalidates the index, so rebuild once.** Search
+works by comparing the vector for your question with the stored vectors, and vectors
+from two different models or configurations are not comparable — the same way a
+measurement in inches is not comparable with one in centimetres. `rag-tools` stores a
+**fingerprint** (a hash of the model file, the text prefixes and the pooling method)
+so it can tell when they disagree. Point `embed` at a new endpoint and every search
+returns `FINGERPRINT_MISMATCH` until the corpus has been re-embedded:
+
+```
+rag_validate_config    # fix everything it reports, first
+rag_rebuild_index      # once, after the config is final
+rag_health_check       # should now report fingerprint_problem: null
+```
+
+Rebuild *after* you finish editing the config, not after every small change: it
+re-embeds every chunk (1,582 chunks took about a minute on a GPU here), and starting
+a second rebuild while the first is still running only wastes the machine. Note that
+this error stops keyword search too, even though keyword search never uses a vector
+— the store refuses to answer at all while it knows its own numbers are stale, which
+is the right call but looks like a bug.
 
 ## Archive credentials (XNAT / LONI)
 
@@ -263,7 +489,7 @@ python _verify_all.py --only rules   # one gate, matched by label or script name
 `_verify_all.py` streams `_scratch/_verify_report.txt` and ends with a trailer:
 
 ```
-[RUN COMPLETE] pid=... gates=20 passed=20 failed=0 missing=0 verdict=PASS
+[RUN COMPLETE] pid=... gates=24 passed=24 failed=0 missing=0 verdict=PASS
 ```
 
 **Read the trailer.** A report with no `[RUN COMPLETE]` line was *interrupted* —
@@ -289,7 +515,7 @@ proves nothing.
 ## Tool reference
 
 <!-- BEGIN GENERATED TOOL REFERENCE -->
-Total: **128 tools across 18 servers**, read back from a live `tools/list` handshake with each server (registry generated 2026-12-02T21:10:01Z). Regenerate with `python _generate_readme_tools.py`; never hand-edit these tables.
+Total: **135 tools across 18 servers**, read back from a live `tools/list` handshake with each server (registry generated 2026-12-04T17:28:17Z). Regenerate with `python _generate_readme_tools.py`; never hand-edit these tables.
 
 Required arguments are listed; every other parameter is optional and self-describing in the tool schema. `Effects` marks a tool that touches the network, the disk, or a subprocess, so you can tell what a call will do before you make it.
 
@@ -371,15 +597,16 @@ Entry point: `data_analysis.py`
 
 ## Shared memory and retrieval
 
-### `rag-tools` — 34 tools
+### `rag-tools` — 41 tools
 
 Entry point: `rag_tools.py`
 
 | Tool | What it does | Required | Effects |
 | --- | --- | --- | --- |
-| `rag_answer` | Retrieve then generate. Hard-errors while generator.model is blank. | `query` | read_only_compute |
+| `rag_answer` | Retrieve, then generate -- but only against an endpoint that can generate. | `query` | read_only_compute |
 | `rag_backfill_content_type` | Type existing entries by inference, or report what would change. | — | write |
 | `rag_build_context_block` | A deduplicated, citation-annotated context block for the model already here. | `query` | read_only_compute |
+| `rag_check_deidentification` | Pre-flight Safe Harbor check on text you are ABOUT to publish. | `text` | read |
 | `rag_chunk_text` | Chunk a string and report real token counts, without embedding anything. | `text` | read_only_compute |
 | `rag_clear_store` | Empty this machine's index. Requires typing the word ERASE. | — | read_only_compute |
 | `rag_contribute_note` | Record an answer so the next person retrieves it instead of re-deriving it. | `answer`, `question` | read_only_compute |
@@ -389,6 +616,7 @@ Entry point: `rag_tools.py`
 | `rag_expand_context` | Return the neighbours of hit chunks. A 384-token hit is rarely the whole passage you needed to read. | `chunk_ids` | read_only_compute |
 | `rag_explain_hit` | Per-chunk breakdown: vector score, standing, votes, who wrote it. | `chunk_id` | read_only_compute |
 | `rag_export_store` | Write the corpus to a portable JSONL file. Vectors are optional and off. | `destination` | filesystem_write |
+| `rag_guardrail_notes` | Per rule: what makes it hold right now, and how it can still be bypassed. | — | read |
 | `rag_health_check` | Report whether the embedding stack is actually usable before relying on it. | — | read_only_compute |
 | `rag_import_store` | Read a rag_export_store file back in, as your own contributions. | `source` | read_only_compute |
 | `rag_index_paths` | Index files and directories into the shared space. | `paths` | filesystem_write |
@@ -396,11 +624,15 @@ Entry point: `rag_tools.py`
 | `rag_index_url` | Fetch a page through the existing guarded fetcher and index it. | `url` | read_only_compute |
 | `rag_list_notes` | The group's recorded answers, with standing and provenance. | — | read_only_compute |
 | `rag_list_sources` | Per-source chunk counts, authors, hashes and whether the file still matches. | — | read_only_compute |
+| `rag_memory_list` | Every memory shard this machine can see, with the verdict on each. | — | read |
+| `rag_memory_put` | Publish one idea as one small durable memory shard in the shared space. | `summary`, `title` | write |
+| `rag_memory_vote` | Report whether a memory shard was accurate and useful, from this client. | `memory_id`, `useful` | write |
 | `rag_rebuild_index` | Re-embed the whole corpus from the log under the current fingerprint. | — | read_only_compute |
 | `rag_reindex_stale` | Re-embed sources whose content changed, or whose chunks no longer fit. | — | read_only_compute |
 | `rag_remove_source` | Remove one source you published, everywhere, by appending a tombstone. | `source_id` | read_only_compute |
 | `rag_report_store` | What is in this machine's index: counts, contributors, standing, staleness. | — | read_only_compute |
 | `rag_rerank_results` | Cross-encoder rerank via a second llama-server holding qwen3-reranker. | `hits_json`, `query` | read_only_compute |
+| `rag_scan_store_for_phi` | Read-only sweep of what is ALREADY stored, for subject data and PHI. | — | read |
 | `rag_search` | Vector similarity only. Prefer rag_search_hybrid for real questions. | `query` | read_only_compute |
 | `rag_search_hybrid` | Vectors and FTS5 merged by reciprocal rank fusion. The default to reach for. | `query` | read_only_compute |
 | `rag_search_keyword` | FTS5 keyword search only: exact identifiers, error text, numbers. | `query` | read_only_compute |
@@ -411,6 +643,7 @@ Entry point: `rag_tools.py`
 | `rag_sync_shared` | Tail the shared log into this machine's index, then embed what is new. | — | read_only_compute |
 | `rag_validate_config` | Resolve the config and report every problem. Writes nothing. | — | filesystem_write |
 | `rag_vote_note` | Vote a contributed answer up or down. One vote per person per note. | `entry_id`, `useful` | read_only_compute |
+| `rag_workspace_rules` | The workspace's rules, labelled by what actually enforces each one. | — | read |
 
 ## Imaging and archives
 
@@ -575,8 +808,9 @@ source of truth. Edit the source and regenerate:
 | README tool tables | `master_tool_registry.json` | `python _generate_readme_tools.py` |
 
 Hand-editing an artifact is how a repo ends up with two contradictory answers.
-Each generator has a `--check` mode that goes red on drift, and those checks are
-gates.
+Each generator has a `--check` mode that goes red on drift. The registry and
+settings checks run as gates inside `_verify_all.py`; the README check is not one
+of them, so run it yourself — see "What is deliberately not here".
 
 **`_scratch/` is the only disposable directory.** Probes, one-off repros,
 generated reports and downloaded fixtures go there — never in the root, never in
@@ -625,7 +859,7 @@ drift and only one of them is validated.
 
 | Skill | Use it when |
 | --- | --- |
-| `choose-mcp-tool` | You need to route among 128 tools, or a result looks too clean |
+| `choose-mcp-tool` | You need to route among 135 tools, or a result looks too clean |
 | `setup-mcp-servers` | Installing, registering, relocating, or deciding on `rag-tools` |
 | `verify-mcp-suite` | Running or interpreting the gate suite, or a run stopped early |
 | `rag-corpus-maintenance` | Indexing, rebuilding, syncing, or removing corpus content |
@@ -638,6 +872,23 @@ drift and only one of them is validated.
   `sentence_transform_model/README.md`.
 - **The RAG corpus itself** (`rag_store/`) — that is team content, and the
   SQLite index is derived and rebuildable. Neither belongs in git.
+- **`policy_guard.py` is not wired into any server.** The module is finished and
+  its own smoke test passes, but nothing imports it, so the generic signed-policy
+  deny layer it provides enforces nothing. Do not describe *that module* as
+  enforcement. It is **not** true that no guardrail is enforced: the refusals that
+  matter are written into the code paths themselves — a PHI check before a shared
+  write, the archive tools off by default, `https` required for a remote model
+  unless a role opts out in writing, the index fingerprint, path containment — and
+  `_check_rag_rules.py` proves each one still refuses, and that the catalogue in
+  `rag_rules.py` claims no more than the code actually does. Ask
+  `rag_workspace_rules` or `rag_guardrail_notes` which kind a rule is: enforced by
+  code, checked by a gate at verification time, or only advice.
+- **The README tool tables are not a gate.** `python _generate_readme_tools.py
+  --check` proves the tables match the registry, and `_verify_all.py` runs the
+  equivalent drift check for the registry and the settings file — but *not* for
+  the README. That is how the tables here sat claiming 128 tools well after the
+  real number moved. Run that check by hand whenever you add, rename or
+  re-describe a tool.
 - **`_smoke_run.py` and `_check_gate_inventory.py`** — the per-tool contract
   smoke test and the gate-inventory check both resolve a sibling project that is
   not part of the server surface. They were left behind rather than shipped
@@ -654,7 +905,14 @@ drift and only one of them is validated.
 | Server shows *failed to start* / *Connection closed* | It died on import and closed stdout. Run `probe_mcp_server_handshakes` (server `environment`) — it launches each server the way the client does and returns the real traceback as `root_cause`. |
 | Tools still missing after you fixed the config | The MCP client caches a dead connection until reload. A handshake probe that reports OK while the editor shows nothing means **reload the client**, not re-fix the file. |
 | `STORE_UNAVAILABLE` from every `rag-*` tool | The SQLite store could not be opened. Check `collaboration.local_index_dir` is on **local disk** and writable — `open_store` refuses a network-share path. |
+| Every `rag-*` search returns `FINGERPRINT_MISMATCH` | The stored vectors were made under different embedding settings — a different model, prefix, pooling, or a `remote_endpoints.embed.base_url` you just pointed somewhere new. They cannot be compared with the ones this config produces, so the store refuses to rank rather than returning an order that looks fine and is wrong. Run `rag_validate_config`, fix what it reports, then `rag_rebuild_index` **once**. Keyword search fails with this too; that is expected. |
+| A remote role 404s, or reports it could not embed | `base_url` probably contains the endpoint path. It must be origin only: `http://host:8081`, not `http://host:8081/v1/embeddings`. |
+| `REMOTE_BLOCKED` naming `allow_insecure_remote` | Not a fault. The role points at plain `http` on a machine that is not this one. Either serve it over `https`, or set `allow_insecure_remote: true` on that role knowing the text crosses that network unencrypted, and that without an `api_key` other machines can call the endpoint too. |
+| `rag_answer` returns `GENERATOR_NOT_CONFIGURED` | Expected while no generator is set up. The generator is a separate optional model that only turns retrieved passages into paragraphs — it is not your coding agent's model. Use `rag_build_context_block` and read the passages yourself. |
 | Every `rag-*` call times out in a row | A rebuild is draining and holding the embedding daemon. Watch `rag_report_store`'s chunk count twice a minute apart before debugging anything else. |
+| A publish returns `queued_locally: true` | Not an error. The shared folder was unwritable, so the write is spooled under `local_index_dir` and will deliver itself on the next sync or sweep. The content is already searchable *on this machine*. Check `rag_share_status` if it never clears. |
+| An index run reports `awaiting_files` | A `docref://` pointer arrived but its bytes have not turned up in `<shared_dir>/files/` yet. This is a **transient** state, deliberately not called a failure — re-sync once the store catches up. A permanent error for a shard that simply arrived early is how real failures stop being noticeable. |
+| A memory shard you know exists never comes back from search | Run `rag_memory_list`. Below 20 votes it is merely *undecided* and still retrieved; at 20+ votes under 75% in favour it is **disabled** and excluded from every search path on purpose. `decided` and `disabled` are reported apart so you can tell which one you are looking at. |
 | A gate reports `[MISSING]` | The script is absent, so that property is unchecked. The run is not green and the gate is not broken — say which controls are not running. |
 | A report stops mid-list with no trailer | Interrupted, not failed. Rerun it detached. |
 | PowerShell redirect wrote mojibake | Bare `>` produces UTF-16LE. `Set-Content -Encoding UTF8` on PowerShell 5.x writes a **BOM** that `ast.parse` rejects even though `import` accepts it. Let Python write its own UTF-8 file. |
