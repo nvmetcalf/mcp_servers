@@ -149,9 +149,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def _record(self, path, sent, total):
         if not self.log_file:
             return
-        with open(self.log_file, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"path": path, "sent": sent,
-                                 "total": total}) + "\n")
+        _gate_lib.append_record(self.log_file, {"path": path, "sent": sent,
+                                                "total": total})
 
     def log_message(self, *args):
         pass
@@ -181,20 +180,15 @@ def _start(log_file):
 
 
 def _records(path):
-    if not os.path.isfile(path):
-        return []
-    with open(path, encoding="utf-8") as fh:
-        return [json.loads(line) for line in fh if line.strip()]
+    return _gate_lib.read_records(path)
 
 
 def _wait_for(path, needle, timeout=15.0):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        for record in _records(path):
-            if record["path"] == needle:
-                return record
-        time.sleep(0.05)
-    return None
+    return _gate_lib.wait_for_record(path, needle, timeout)
+
+
+def _clear(path):
+    return _gate_lib.remove_log(path)
 
 
 class _Policy:
@@ -228,14 +222,12 @@ def detector_selftest():
     This is the only thing that separates "the cap stopped the peer" from "the peer
     cannot finish a body", and both look identical in the log.
     """
-    _workspace.ensure(_workspace.scratch_dir())
+    harness = _gate_lib.selftest_jsonl_log()
     _workspace.ensure(_workspace.smoke_dir())
-    log = _workspace.report_path("_stream_selftest.jsonl")
+    log = _gate_lib.scratch_log_path("_stream_selftest.jsonl")
     out_dir = os.path.join(_workspace.smoke_dir(), "stream_selftest")
     os.makedirs(out_dir, exist_ok=True)
-    for path in (log,):
-        if os.path.isfile(path):
-            os.remove(path)
+    _clear(log)
     srv = None
     probe = 2 * 1024 * 1024
     try:
@@ -253,17 +245,15 @@ def detector_selftest():
             raise AssertionError("an UNCAPPED download delivered only %d of %d "
                                  "bytes, so a short write cannot be attributed to a "
                                  "cap" % (record["sent"], record["total"]))
-        return ("uncapped download delivered all %d bytes, so a peer that comes up "
-                "short is evidence the download was stopped" % record["sent"])
+        return ("%s; an uncapped download delivered all %d bytes, so a peer that "
+                "comes up short is evidence the download was stopped"
+                % (harness, record["sent"]))
     finally:
         if srv is not None:
             srv.shutdown()
             srv.server_close()
         time.sleep(0.3)
-        try:
-            os.remove(log)
-        except OSError:
-            pass
+        _clear(log)
 
 
 def main():
@@ -272,9 +262,8 @@ def main():
     _workspace.ensure(_workspace.smoke_dir())
     out_dir = os.path.join(_workspace.smoke_dir(), "stream_gate")
     os.makedirs(out_dir, exist_ok=True)
-    log = _workspace.report_path("_stream_main.jsonl")
-    if os.path.isfile(log):
-        os.remove(log)
+    log = _gate_lib.scratch_log_path("_stream_main.jsonl")
+    _clear(log)
     srv = None
     try:
         srv, port = _start(log)
@@ -392,10 +381,10 @@ def main():
             srv.shutdown()
             srv.server_close()
         time.sleep(0.3)
-        try:
-            os.remove(log)
-        except OSError:
-            pass
+        left_behind = _clear(log)
+        if left_behind:
+            gate.note("the scratch log was left behind, not deleted: %s"
+                      % left_behind)
 
     gate.note("peak memory is inferred, not measured: the two measurements here are "
               "the peer's write count and the temp file's growth, both taken outside "

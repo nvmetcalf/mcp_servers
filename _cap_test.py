@@ -19,7 +19,6 @@ server to have written all of it. If an uncapped read also comes up short, then
 """
 
 import http.server
-import json
 import os
 import sys
 import threading
@@ -27,7 +26,6 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _gate_lib  # noqa: E402
-import _workspace  # noqa: E402
 import content_safety  # noqa: E402
 import requests  # noqa: E402
 
@@ -105,9 +103,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def _record(self, path, sent, total):
         if not self.log_file:
             return
-        with open(self.log_file, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"path": path, "sent": sent,
-                                 "total": total}) + "\n")
+        # Serialised through _gate_lib. Handler threads finish at the same moment
+        # -- the 8 MB body thread is still writing when the next control's request
+        # is served -- and an unlocked append let two records interleave.
+        _gate_lib.append_record(self.log_file, {"path": path, "sent": sent,
+                                                "total": total})
 
     def log_message(self, *args):
         pass
@@ -139,26 +139,29 @@ def _start(log_file, redirect_to=None):
 
 
 def _clear(path):
-    if os.path.isfile(path):
-        os.remove(path)
+    return _gate_lib.remove_log(path)
 
 
 def _records(path):
-    if not os.path.isfile(path):
-        return []
-    with open(path, encoding="utf-8") as fh:
-        return [json.loads(line) for line in fh if line.strip()]
+    return _gate_lib.read_records(path)
 
 
 def _wait_for(path, needle, timeout=10.0):
     """The handler records on exit, which can lag the client's return."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        for record in _records(path):
-            if record["path"] == needle:
-                return record
-        time.sleep(0.05)
-    return None
+    return _gate_lib.wait_for_record(path, needle, timeout)
+
+
+def _nothing_recorded(path, what):
+    """A failure message that says what IS in the log, not just that it is empty.
+
+    The original said "recorded nothing" and left it there. Half a record on disk
+    is a different finding from an empty file -- it means the write was torn, not
+    that the transfer never happened -- and that distinction is the difference
+    between fixing the harness and fixing the guard.
+    """
+    return ("%s; the log held %d complete record(s) and an unterminated tail of "
+            "%r" % (what, len(_records(path)),
+                    _gate_lib.pending_tail(path)[:80]))
 
 
 class _Policy:
@@ -191,8 +194,8 @@ def detector_selftest():
     from "the server cannot finish a body", and the gate would print a pass for a
     harness that never measured anything.
     """
-    log = _workspace.report_path("_cap_selftest.jsonl")
-    _workspace.ensure(_workspace.scratch_dir())
+    harness = _gate_lib.selftest_jsonl_log()
+    log = _gate_lib.scratch_log_path("_cap_selftest.jsonl")
     _clear(log)
     srv = None
     probe = 2 * 1024 * 1024
@@ -212,9 +215,9 @@ def detector_selftest():
             raise AssertionError("an UNCAPPED read delivered only %d of %d bytes, "
                                  "so a short write cannot be attributed to the cap"
                                  % (record["sent"], record["total"]))
-        return ("uncapped fetch delivered all %d bytes, so a server that comes up "
-                "short is evidence the cap stopped the download"
-                % record["sent"])
+        return ("%s; an uncapped fetch delivered all %d bytes, so a server that "
+                "comes up short is evidence the cap stopped the download"
+                % (harness, record["sent"]))
     finally:
         if srv is not None:
             srv.shutdown()
@@ -225,8 +228,7 @@ def detector_selftest():
 def main():
     gate.run_selftest(detector_selftest)
 
-    log = _workspace.report_path("_cap_main.jsonl")
-    _workspace.ensure(_workspace.scratch_dir())
+    log = _gate_lib.scratch_log_path("_cap_main.jsonl")
     _clear(log)
     srv = None
     real_session_close = requests.Session.close
@@ -240,7 +242,8 @@ def main():
                 timeout=30, retries=0, max_bytes=CAP)
         record = _wait_for(log, "/body/%d?c=1" % BIG)
         if record is None:
-            gate.abort("the server recorded nothing for the capped fetch")
+            gate.abort(_nothing_recorded(log, "the server recorded nothing for the "
+                                              "capped fetch"))
         if not error:
             gate.fail("an %d byte body passed a %d byte cap" % (BIG, CAP))
         else:
@@ -318,8 +321,9 @@ def main():
                 timeout=30, retries=0, max_bytes=CAP)
         hop = _wait_for(log, "/body/%d?hop=c=4" % BIG)
         if hop is None:
-            gate.fail("the redirected body was never fetched, so the cap on hop 2 "
-                      "was never exercised (%s)" % error)
+            gate.fail(_nothing_recorded(
+                log, "the redirected body was never fetched, so the cap on hop 2 "
+                     "was never exercised (%s)" % error))
         else:
             if not error or str(CAP) not in error:
                 gate.fail("the %d byte cap did not apply after a redirect: %r"
@@ -401,7 +405,10 @@ def main():
             srv.shutdown()
             srv.server_close()
         time.sleep(0.4)          # let handler threads finish recording
-        _clear(log)
+        left_behind = _clear(log)
+        if left_behind:
+            gate.note("the scratch log was left behind, not deleted: %s"
+                      % left_behind)
 
     gate.note("the byte counts are taken on the server, not from the client: the "
               "refusal message named the cap accurately even in the version that "

@@ -117,6 +117,31 @@ def emit(stream, text):
         print(text.encode("ascii", "replace").decode("ascii"))
 
 
+def crash_block(lines, cap=16):
+    """The traceback in a gate's output, header included, or an empty list.
+
+    run_gate used to hand back only the last six lines of a failing gate. For a
+    crash those six are the tail of the stack plus the exception message, while
+    the header and the frames naming the file and line that raised sit ABOVE them
+    and were dropped. That is how a torn-write bug in _cap_test.py reached the
+    report as "JSONDecodeError: Extra data: line 1 column 8" with nothing naming
+    the gate at all, and it was then misdiagnosed as a port collision on servers
+    that gate never binds. A crash report that cannot say where it crashed is not
+    a report.
+    """
+    starts = [index for index, line in enumerate(lines)
+              if line.startswith("Traceback (most recent call last)")]
+    if not starts:
+        return []
+    block = lines[starts[-1]:]
+    if len(block) > cap:
+        keep = cap // 2
+        block = (block[:keep]
+                 + ["... %d frame line(s) elided ..." % (len(block) - cap)]
+                 + block[-(cap - keep):])
+    return block
+
+
 def run_gate(label, script, args, cwd, timeout):
     """(status, detail_lines) for one gate. status is PASS/FAIL/TIMEOUT/MISSING."""
     path = script if os.path.isabs(script) else os.path.join(cwd, script)
@@ -157,6 +182,15 @@ def run_gate(label, script, args, cwd, timeout):
     # FAIL lines first: they name the finding, and the summary line alone would say
     # only "3 check(s) failed" while the reason sat further up the log.
     fails = [ln for ln in nonblank if ln.startswith("FAIL:")][-5:]
+    crash = crash_block(nonblank)
+    if crash:
+        # The gate did not report a failure, it died. Its own FAIL lines cannot
+        # exist, so the only useful detail is the stack -- header and frames, not
+        # just the exception line the old six-line tail happened to keep.
+        detail = list(crash)
+        if nonblank[-1] not in detail:
+            detail.append(nonblank[-1])
+        return "FAIL", detail
     tail = (fails + nonblank[-1:]) if fails else (
         nonblank[-6:] or ["gate produced no output; exit code %d"
                           % proc.returncode])
@@ -164,12 +198,16 @@ def run_gate(label, script, args, cwd, timeout):
 
 
 SELFTEST_CASES = (
-    # (name, source, expected status)
+    # (name, source, expected status, strings the detail MUST contain)
     ("runner-pass", "print('finding')\nprint('all good')\nraise SystemExit(0)\n",
-     "PASS"),
+     "PASS", []),
     ("runner-fail", "print('FAIL: planted')\nprint('1 check(s) failed')\n"
-     "raise SystemExit(1)\n", "FAIL"),
-    ("runner-timeout", "import time\ntime.sleep(30)\n", "TIMEOUT"),
+     "raise SystemExit(1)\n", "FAIL", ["planted"]),
+    ("runner-timeout", "import time\ntime.sleep(30)\n", "TIMEOUT", []),
+    # A gate that dies rather than reporting. The detail must name the raising
+    # function, which is the frame the old six-line tail threw away.
+    ("runner-crash", "def raiser_frame():\n    raise ValueError('boom')\n"
+     "raiser_frame()\n", "FAIL", ["ValueError: boom", "raiser_frame"]),
 )
 
 
@@ -180,11 +218,14 @@ def selftest_runner():
     reports a clean sheet either way. Here the thing under test is the runner's own
     verdict plumbing, and the failure it guards against is the one already recorded
     in run_gate -- a status path that raises instead of reporting, which turns a real
-    failure into an apparently interrupted run. Costs three short subprocesses.
+    failure into an apparently interrupted run. The fourth case is the newer one: a
+    gate that crashes must come back naming WHERE it crashed, because a report that
+    says only "JSONDecodeError" got a harness bug attributed to the wrong subsystem.
+    Costs four short subprocesses.
     """
     _workspace.ensure(_workspace.scratch_dir())
     problems = []
-    for name, source, expected in SELFTEST_CASES:
+    for name, source, expected, required in SELFTEST_CASES:
         path = _workspace.report_path("_runner_selftest_%s.py" % name)
         with io.open(path, "w", encoding="utf-8") as handle:
             handle.write(source)
@@ -203,9 +244,15 @@ def selftest_runner():
         if status != expected:
             problems.append("%s rendered %s, expected %s (%s)"
                             % (name, status, expected, detail))
-        elif status == "FAIL" and not any("planted" in ln for ln in detail):
-            # A FAIL that loses the finding is nearly as bad as no FAIL at all.
-            problems.append("runner-fail reported FAIL but dropped the finding")
+        missing = [needle for needle in required
+                   if not any(needle in line for line in detail)]
+        if missing:
+            # A FAIL that loses the finding, or a crash that loses the frame, is
+            # nearly as bad as no FAIL at all -- it sends the reader off to fix
+            # whatever the exception's vocabulary happens to suggest.
+            problems.append("%s reported %s but dropped %r from the detail; the "
+                            "runner must show what the gate found, and where a "
+                            "crashed gate died" % (name, status, missing))
     # And the fourth status, which needs no subprocess: a script that is not there.
     status, _detail = run_gate("absent", _workspace.report_path(
         "_runner_selftest_no_such_gate.py"), [], ROOT, 5)
@@ -254,7 +301,8 @@ def main() -> int:
                  "verdict=FAIL" % (os.getpid(), len(gates)))
             return 1
         emit(out, "        runner self-test passed: PASS, FAIL, TIMEOUT and MISSING "
-             "all render, and a FAIL carries its finding")
+             "all render, a FAIL carries its finding, and a crash keeps the frame "
+             "that names where it died")
         for index, (label, script, args, cwd, timeout) in enumerate(gates, 1):
             started = time.time()
             status, detail = run_gate(label, script, args, cwd, timeout)

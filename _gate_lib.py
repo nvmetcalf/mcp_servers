@@ -19,6 +19,9 @@ import io
 import json
 import os
 import sys
+import threading
+import time
+import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _workspace  # noqa: E402
@@ -236,6 +239,253 @@ class Gate:
 
 def main_gate(name: str) -> Gate:
     return Gate(name)
+
+
+class TornRecordError(Exception):
+    """A COMPLETE JSONL line that will not parse.
+
+    Distinct from a line that has not finished being written. The first is damage
+    and must stop the gate; the second is normal and must be waited out. Treating
+    them alike is how a gate loses the one measurement it exists to take and then
+    reports a pass.
+    """
+
+
+_LOG_LOCKS = {}
+_LOG_LOCKS_GUARD = threading.Lock()
+
+# Four hex, drawn once per process. rag_tools.py already records why pid alone is
+# not a uniqueness claim: pids get reused. It is drawn once rather than per call
+# so the mapping stays a function -- asking for the same log name twice must return
+# the same path, or a caller would write to one file and read another.
+_RUN_NONCE = uuid.uuid4().hex[:4]
+
+
+def _log_lock(path: str) -> threading.Lock:
+    """One lock per resolved path, shared by every thread in this process."""
+    key = os.path.normcase(os.path.abspath(path))
+    with _LOG_LOCKS_GUARD:
+        lock = _LOG_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _LOG_LOCKS[key] = lock
+        return lock
+
+
+def scratch_log_path(name: str) -> str:
+    """A scratch JSONL path scoped to this process run.
+
+    _workspace.report_path() hands out a FIXED path, and two processes running the
+    same gate -- the suite plus a standalone run of one gate, which is exactly what
+    a debugging session does -- appended to one file and deleted each other's
+    records mid-read. That is how _cap_test.py came to report a JSON error naming a
+    byte count from a body another run had asked for.
+
+    Pid plus four hex, not pid alone, and the reason is rag_tools.py's own comment
+    on shard names: pids get reused. A recycled pid finding a log a crashed run left
+    behind would have _wait_for match a record this run never produced -- a false
+    pass on a stale measurement, which is worse than the crash this replaced.
+    """
+    if os.sep in name or (os.altsep and os.altsep in name):
+        raise ValueError("scratch_log_path takes a bare file name, got %r" % name)
+    _workspace.ensure(_workspace.scratch_dir())
+    base, ext = os.path.splitext(name)
+    return _workspace.report_path("%s.%d-%s%s"
+                                  % (base, os.getpid(), _RUN_NONCE,
+                                     ext or ".jsonl"))
+
+
+def append_record(path: str, record) -> None:
+    """Append one record as one whole line, serialised against every other writer.
+
+    Three stand-in HTTP servers record what they sent by appending from handler
+    threads to a file the test reads back. The original did
+    `open(path, "a", encoding="utf-8").write(json.dumps(...) + "\\n")` with no
+    lock, so two handler threads finishing at the same moment could interleave and
+    leave a line beginning mid-record. The reader then raised, the traceback
+    escaped the gate, and the suite reported a failure with no finding in it.
+
+    Binary mode matters as much as the lock: text mode translates \\n to \\r\\n on
+    Windows, putting a second transformation between the bytes written and the
+    bytes parsed -- a translation the reader survived by accident, not by design.
+    """
+    line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+    with _log_lock(path):
+        with open(path, "ab") as handle:
+            handle.write(line)
+
+
+def read_records(path: str) -> list:
+    """Every COMPLETE record in a scratch log.
+
+    A trailing fragment with no newline is a write still in flight: it is left
+    alone, and the caller's poll loop sees it on the next pass. A complete line
+    that will not parse raises TornRecordError instead of being skipped. Skipping
+    is right for content_safety.py's ledger lookup, where a torn line costs one
+    lookup; it is wrong here, where a torn line silently deletes the measurement
+    and the gate prints a clean sheet over the gap.
+    """
+    if not os.path.isfile(path):
+        return []
+    with _log_lock(path):
+        with open(path, "rb") as handle:
+            blob = handle.read()
+    complete, _sep, trailing = blob.rpartition(b"\n")
+    out = []
+    for index, raw in enumerate(complete.split(b"\n"), start=1):
+        if not raw.strip():
+            continue
+        try:
+            out.append(json.loads(raw.decode("utf-8")))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise TornRecordError(
+                "record %d of %s is not valid JSON: %s; raw=%r; the unterminated "
+                "tail at end-of-file was %r"
+                % (index, os.path.basename(path), exc, raw[:160],
+                   trailing[:80])) from exc
+    return out
+
+
+def pending_tail(path: str) -> bytes:
+    """The unterminated fragment at end-of-file, if any. For diagnostics only."""
+    if not os.path.isfile(path):
+        return b""
+    with _log_lock(path):
+        with open(path, "rb") as handle:
+            blob = handle.read()
+    return blob[blob.rfind(b"\n") + 1:]
+
+
+def wait_for_record(path: str, needle: str, timeout: float = 10.0,
+                    key: str = "path"):
+    """The first record whose `key` equals `needle`, or None.
+
+    Servers record on their way out of do_GET, which can lag the client's return,
+    so polling is the contract. TornRecordError propagates: a corrupt record is
+    not a reason to keep polling for ten more seconds.
+    """
+    deadline = time.time() + timeout
+    while True:
+        for record in read_records(path):
+            if record.get(key) == needle:
+                return record
+        if time.time() >= deadline:
+            return None
+        time.sleep(0.05)
+
+
+def remove_log(path: str, timeout: float = 2.0):
+    """Delete a scratch log, waiting out a writer that still holds it.
+
+    Returns None on success, or the reason it could not be removed. Windows
+    refuses to remove a file another thread has open for append, and these handler
+    threads are daemon threads that outlive srv.shutdown(). The old code called a
+    bare os.remove, which raised, or wrapped it in `except OSError: pass`, which
+    hid it -- both worse than returning the reason and letting the gate say so.
+    """
+    deadline = time.time() + timeout
+    reason = None
+    while True:
+        if not os.path.isfile(path):
+            return None
+        try:
+            os.remove(path)
+            return None
+        except OSError as exc:
+            reason = "%s: %s" % (type(exc).__name__, exc)
+        if time.time() >= deadline:
+            return reason
+        time.sleep(0.05)
+
+
+def selftest_jsonl_log() -> str:
+    """Prove the side-channel contract before any gate trusts a record it reads.
+
+    Four claims, each checked rather than assumed: records round-trip; an
+    unterminated tail is tolerated rather than fatal; a COMPLETE line that will not
+    parse is fatal rather than skipped; and concurrent writers do not interleave.
+    The middle two are the pair that matters -- a reader that survives both by the
+    same code path is not being tolerant, it is swallowing damage.
+    """
+    path = scratch_log_path("_gate_lib_jsonl_selftest")
+    remove_log(path)
+    threads = []
+    try:
+        append_record(path, {"path": "/one", "sent": 1})
+        append_record(path, {"path": "/two", "sent": 2})
+        got = read_records(path)
+        if [r["path"] for r in got] != ["/one", "/two"]:
+            raise AssertionError("round-trip lost or reordered records: %r" % got)
+
+        # A write caught mid-flight must not parse, and must not raise either.
+        # The fragment has to be a valid record once finished, or "it did not
+        # parse" would be about the fixture rather than about the framing.
+        with _log_lock(path):
+            with open(path, "ab") as handle:
+                handle.write(b'{"path": "/unfinished", "sent": 7')
+        if len(read_records(path)) != 2:
+            raise AssertionError("the unterminated tail was read as a record")
+        if b"/unfinished" not in pending_tail(path):
+            raise AssertionError("pending_tail did not report the in-flight "
+                                 "fragment, so a timeout could not name it")
+
+        # The same bytes, once terminated, are a record like any other.
+        with _log_lock(path):
+            with open(path, "ab") as handle:
+                handle.write(b"}\n")
+        if len(read_records(path)) != 3:
+            raise AssertionError("the completed line was never read")
+        with _log_lock(path):
+            with open(path, "ab") as handle:
+                handle.write(b'{"path": 8388608, "sent"\n')
+        try:
+            read_records(path)
+        except TornRecordError:
+            pass
+        else:
+            raise AssertionError("a complete but corrupt line was accepted; a "
+                                 "reader that skips it reports a pass over a "
+                                 "missing measurement")
+
+        # And the property the lock exists for: many writers, no interleaving.
+        remove_log(path)
+        workers, per_worker = 6, 60
+
+        def writer(worker_id):
+            for n in range(per_worker):
+                append_record(path, {"path": "/w%d/%d" % (worker_id, n),
+                                     "sent": n, "total": per_worker,
+                                     "pad": "x" * 96})
+
+        threads = [threading.Thread(target=writer, args=(i,))
+                   for i in range(workers)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        threads = []
+        got = read_records(path)
+        if len(got) != workers * per_worker:
+            raise AssertionError("%d of %d concurrent records survived; a short "
+                                 "count here means writers interleaved, which is "
+                                 "the exact defect this module exists to remove"
+                                 % (len(got), workers * per_worker))
+        if scratch_log_path("x.jsonl") == _workspace.report_path("x.jsonl"):
+            raise AssertionError("scratch_log_path is not process-scoped, so two "
+                                 "concurrent runs still share one log")
+        if scratch_log_path("x.jsonl") != scratch_log_path("x.jsonl"):
+            raise AssertionError("scratch_log_path is not a function: asking twice "
+                                 "for one log name returned two different files, "
+                                 "so a writer and its reader would never meet")
+        return ("%d records round-tripped; an in-flight tail was ignored while a "
+                "complete corrupt line raised TornRecordError; %d threads x %d "
+                "appends came back with no interleaving; logs are scoped to "
+                "pid %d nonce %s"
+                % (2, workers, per_worker, os.getpid(), _RUN_NONCE))
+    finally:
+        for thread in threads:
+            thread.join()
+        remove_log(path)
 
 
 def comments_in(source: str) -> dict:

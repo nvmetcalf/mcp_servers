@@ -115,3 +115,26 @@ controls failing to fire have repeatedly exposed the gate rather than the code:
 over-broad rules that flagged safe patterns, a scanner reading the wrong region, a
 control planted outside the region it claimed to test, and a fault plant that was
 mathematically incapable of firing.
+
+## When a gate crashes rather than fails
+
+A gate that dies prints a traceback instead of a `FAIL:` line. The runner keeps the
+whole traceback now — header and frames — because it used to keep only the last six
+lines, which preserves the exception and discards whatever raised it. Before that fix,
+`JSONDecodeError: Extra data: line 1 column 8` from `_cap_test.py` reached a report
+naming no gate at all, and it got attributed to a port collision on the 8911-8933
+llama-server ports. That gate binds port 0; it has no fixed port to collide with. The
+actual cause was two handler threads appending to one unlocked scratch file, which left
+a line starting mid-record at the byte count `8388608` — seven characters, which is
+exactly what "column 8" was pointing at.
+
+- **An exception's vocabulary is not a diagnosis.** "JSON decode error" is the symptom.
+  The number inside it named the record that had been torn, and reading it would have
+  ended the investigation in one step.
+- **A scratch file with a fixed name is shared state.** The suite and a standalone run
+  of one gate are two processes, and they were writing one file. `_gate_lib` now hands
+  out pid-plus-random names and serialises appends.
+- **Tolerate a torn tail, never a torn record.** An unterminated final line is a write
+  in flight and gets waited out; a complete line that will not parse raises
+  `TornRecordError`. A reader that skips both kinds reports a pass over the measurement
+  it just lost.

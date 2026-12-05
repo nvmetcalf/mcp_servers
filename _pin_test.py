@@ -33,7 +33,6 @@ import threading
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _gate_lib  # noqa: E402
-import _workspace  # noqa: E402
 import content_safety  # noqa: E402
 
 HOST_A = "127.0.0.1"          # where the policy says to go
@@ -56,8 +55,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                   "path": self.path,
                   "host_header": self.headers.get("Host")}
         if self.log_file:
-            with open(self.log_file, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(record) + "\n")
+            _gate_lib.append_record(self.log_file, record)
         if self.path == "/redirect" and self.redirect_to:
             self.send_response(302)
             self.send_header("Location", self.redirect_to)
@@ -81,15 +79,17 @@ class _Server(http.server.ThreadingHTTPServer):
 
 
 def _records(path):
-    if not os.path.isfile(path):
-        return []
-    with open(path, encoding="utf-8") as fh:
-        return [json.loads(line) for line in fh if line.strip()]
+    """Complete records only. A torn tail is a write in flight, not a finding.
+
+    The old reader did json.loads on every line, so an interleaved append from two
+    handler threads raised out of the middle of a control and the gate died with a
+    traceback instead of reporting a result.
+    """
+    return _gate_lib.read_records(path)
 
 
 def _clear(path):
-    if os.path.isfile(path):
-        os.remove(path)
+    return _gate_lib.remove_log(path)
 
 
 def _start(host, port, log_file, redirect_to=None):
@@ -117,10 +117,10 @@ def detector_selftest():
     """
     import requests
 
+    harness = _gate_lib.selftest_jsonl_log()
     port = _free_port()
-    log_a = _workspace.report_path("_pin_selftest_a.jsonl")
-    log_b = _workspace.report_path("_pin_selftest_b.jsonl")
-    _workspace.ensure(_workspace.scratch_dir())
+    log_a = _gate_lib.scratch_log_path("_pin_selftest_a.jsonl")
+    log_b = _gate_lib.scratch_log_path("_pin_selftest_b.jsonl")
     for path in (log_a, log_b):
         _clear(path)
     srv_a = srv_b = None
@@ -157,8 +157,8 @@ def detector_selftest():
         if hit_a:
             raise AssertionError("the unpinned control also reached %s; the two "
                                  "servers are not distinguishable" % HOST_A)
-        return ("unpinned request reached %s and not %s, so landing on %s is "
-                "evidence of a pin" % (HOST_B, HOST_A, HOST_A))
+        return ("%s; an unpinned request reached %s and not %s, so landing on %s "
+                "is evidence of a pin" % (harness, HOST_B, HOST_A, HOST_A))
     finally:
         socket.getaddrinfo = real_getaddrinfo
         for srv in (srv_a, srv_b):
@@ -173,9 +173,8 @@ def main():
     gate.run_selftest(detector_selftest)
 
     port = _free_port()
-    log_a = _workspace.report_path("_pin_a.jsonl")
-    log_b = _workspace.report_path("_pin_b.jsonl")
-    _workspace.ensure(_workspace.scratch_dir())
+    log_a = _gate_lib.scratch_log_path("_pin_a.jsonl")
+    log_b = _gate_lib.scratch_log_path("_pin_b.jsonl")
     for path in (log_a, log_b):
         _clear(path)
 
@@ -366,7 +365,10 @@ def main():
                 srv.shutdown()
                 srv.server_close()
         for path in (log_a, log_b):
-            _clear(path)
+            left_behind = _clear(path)
+            if left_behind:
+                gate.note("a scratch log was left behind, not deleted: %s"
+                          % left_behind)
 
     gate.note("the policy's DNS answer is injected; the transport's resolver is "
               "genuinely poisoned, and which server received the request is read "

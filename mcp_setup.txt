@@ -934,6 +934,33 @@ those five as newly earned: a property they did not test when they were written 
 still untested, which is why _smoke_run.py reports UNCOVERED_TOOLS by name instead of
 just a pass count.
 
+THE THREE SERVER-SIDE GATES SHARE A SIDE-CHANNEL AND IT IS NOW SERIALISED. _pin_test.py,
+_cap_test.py and _stream_test.py each stand up a local HTTP server whose handler threads
+append what they actually sent to a JSONL file that the test then reads back. Two things
+used to break. The appends were unlocked, so two handler threads finishing at the same
+moment could interleave and leave a line beginning mid-record; and the file name was
+fixed, so a standalone run of one gate concurrent with the suite wrote the same file and
+both deleted each other's records. The reader did json.loads on every line, so either
+case raised out of the middle of a control. _gate_lib.py owns that contract now --
+append_record, read_records, wait_for_record, remove_log, scratch_log_path -- and
+selftest_jsonl_log() proves it before any of the three reports a result: an unterminated
+tail is a write in flight and is waited out, while a COMPLETE line that will not parse
+raises TornRecordError instead of being skipped, because a reader that skips it prints a
+pass over the measurement it just lost. Log names carry pid plus four hex for the reason
+rag_tools.py already gives about shard names: pids get reused, and a stale log under a
+recycled pid would satisfy a wait with a record this run never produced.
+
+A CRASHED GATE NOW REPORTS WHERE IT DIED, AND IT DID NOT USED TO. run_gate returned the
+last six lines of a failing gate, which for a traceback keeps the exception line and
+throws away the header and the frames naming the file that raised. That is how a torn
+write inside _cap_test.py reached a report as "JSONDecodeError: Extra data: line 1 column
+8" naming no gate at all, and it was then attributed to a port collision between the
+8911-8933 llama-server ports -- which that gate cannot collide with, because it binds
+port 0 and lets the OS choose. crash_block() keeps the traceback now, and the runner's
+own self-test gained a fourth case that fails if the raising frame does not survive into
+the report. The lesson generalises: an exception's vocabulary is not a diagnosis, and a
+report that omits the frame invites you to supply one.
+
 The [MISSING] mechanism is not decorative now that nothing is missing. _verify_all.py
 runs an absent script as [MISSING], that counts against the verdict, and a run with
 missing>0 is NOT a clean suite however many gates passed -- the trailer prints
