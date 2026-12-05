@@ -1,11 +1,11 @@
 {
   "system_metadata": {
-    "generated_utc": "2026-12-02T21:10:01Z",
+    "generated_utc": "2026-12-04T17:28:17Z",
     "generated_by": "_generate_registry.py (live stdio tools/list per server)",
     "note": "Every entry here is read back from a registered FastMCP tool. Regenerate after editing any server file; do not hand-edit.",
     "sdk_import": "from mcp.server.mcpserver import MCPServer",
     "total_servers": 18,
-    "total_tools": 128
+    "total_tools": 135
   },
   "servers": {
     "research-tools": {
@@ -2703,10 +2703,10 @@
       "entry_point": "rag_tools.py",
       "module": "rag_tools",
       "server_title": "rag-tools",
-      "tool_count": 34,
+      "tool_count": 41,
       "tools": {
         "rag_answer": {
-          "description": "Retrieve then generate. Hard-errors while generator.model is blank.\n\nThe embedding model is encoder-only: with --embeddings the chat endpoint says\nthe context does not support logits, and without it the same error appears for\nplain text, because the weights cannot produce tokens. There is no flag on an\nembedding server that yields answers.\n\nSilently answering from the embedder, or falling back to the conversation\nmodel, would produce fluent confident prose attributed to retrieved sources.\nSo this stops, and points at rag_build_context_block instead.",
+          "description": "Retrieve, then generate -- but only against an endpoint that can generate.\n\nThe embedding model is encoder-only: with --embeddings the chat endpoint says\nthe context does not support logits, and without it the same error appears for\nplain text, because the weights cannot produce tokens. There is no flag on an\nembedding server that yields answers.\n\nSilently answering from the embedder, or falling back to the conversation\nmodel, would produce fluent confident prose attributed to retrieved sources. So\nlocally this still stops and points at rag_build_context_block: starting a\nsecond chat process mid-call is a surprise a config file cannot express.\n\nA REMOTE generator is a different case -- the operator pointed that role at a\nserver that already exists -- so that path is wired. See\nanswer_via_remote_generator for the two things it enforces rather than assumes.",
           "required_parameters": [
             "query"
           ],
@@ -2779,6 +2779,25 @@
             }
           },
           "side_effects": "read_only_compute"
+        },
+        "rag_check_deidentification": {
+          "description": "Pre-flight Safe Harbor check on text you are ABOUT to publish.\n\nrag_scan_store_for_phi looks backward at what is already stored. This looks\nforward at a draft, and answers a different question: not \"would this be\nblocked\" but \"which of the 18 HIPAA Safe Harbor identifier categories are\nstill in here, and what would I have to remove\". That is the useful question\nbefore a write, because a refusal that names one rule still leaves you\nguessing whether three more are waiting behind it.\n\nWhy the categories rather than a yes/no: the Privacy Rule states there are no\nrestrictions on the use or disclosure of DE-IDENTIFIED health information.\nSo the line between \"this is knowledge, publish it\" and \"this is a person,\ndo not\" is exactly the identifier list, and a tool that shows the list\nper-category lets a real note through instead of blocking it on a guess.\n\nIt reports `limited_data_set_note` because a limited data set is NOT\nshareable here even though it is a legal research artefact: it may keep\ndates and city/State/ZIP, but only under a signed data use agreement, and a\nfolder every machine tails cannot bind a recipient to one.\n\nRead-only and side-effect free. Nothing is stored, queued or sent, and no\nmatched value is echoed -- evidence comes back masked, because a checker\nthat prints the identifier it found has moved the PHI into a tool result and\na model context, which is the leak it exists to prevent.\n\n`deidentifiable_safe_harbor: true` means no listed identifier category was\nfound. It is NOT a certification of de-identification. The same clause that\nlists the identifiers also requires that you have no actual knowledge the\nresidual information could identify someone, alone or in combination with\nother data you hold, and no scanner can see that other data.",
+          "required_parameters": [
+            "text"
+          ],
+          "parameters": {
+            "include_advisory": {
+              "type": "boolean",
+              "description": "",
+              "default": true
+            },
+            "text": {
+              "type": "string",
+              "description": "",
+              "default": null
+            }
+          },
+          "side_effects": "read"
         },
         "rag_chunk_text": {
           "description": "Chunk a string and report real token counts, without embedding anything.\n\nTuning chunk size should cost milliseconds, not a 24 second model load. Counts\ncome from /tokenize when the model is reachable and are labelled 'estimate'\nwhen it is not, because a chunk sized by an estimate can exceed\nmax_input_tokens without anything noticing.",
@@ -2975,6 +2994,18 @@
           },
           "side_effects": "filesystem_write"
         },
+        "rag_guardrail_notes": {
+          "description": "Per rule: what makes it hold right now, and how it can still be bypassed.\n\nWhere `rag_workspace_rules` is the catalogue a human reads, this is the\nmachine-readable form an agent should weigh before acting: one entry per rule\nwith `kind`, `status`, `holds_because`, `escape_hatch`, and `broken_now`.\n\nThe distinction that matters is between `verified_now` and\n`mitigation_verified`. The first means a refusal was just demonstrated. The\nsecond means a DETECTOR works -- a scanner flagged injection text, a containment\ncheck rejected a path -- while nothing forces anything to call it or to obey it.\nDo not report the second as a control.\n\n`status: BROKEN` means the rule claims enforcement and its probe failed just\nnow. Treat that as an incident: the guarantee is gone while it says so.",
+          "required_parameters": [],
+          "parameters": {
+            "verify": {
+              "type": "boolean",
+              "description": "",
+              "default": true
+            }
+          },
+          "side_effects": "read"
+        },
         "rag_health_check": {
           "description": "Report whether the embedding stack is actually usable before relying on it.\n\nNever returns model contents, and never reports a capability it did not\nmeasure. run_multimodal_probe=true costs three extra embedding requests and\nanswers whether image input is consumed rather than merely advertised.",
           "required_parameters": [],
@@ -3153,6 +3184,108 @@
           },
           "side_effects": "read_only_compute"
         },
+        "rag_memory_list": {
+          "description": "Every memory shard this machine can see, with the verdict on each.\n\nDisabled shards are listed by default. Hiding them would make the corpus\nunable to explain its own gaps: \"that idea is in the share and the readers\nturned it off\" is a different and more useful answer than \"no such idea\", and\nthe first is one rag_memory_vote away from being reversible while the second\nsends someone to re-derive something already written down.",
+          "required_parameters": [],
+          "parameters": {
+            "contributor": {
+              "type": "string",
+              "description": "",
+              "default": ""
+            },
+            "include_disabled": {
+              "type": "boolean",
+              "description": "",
+              "default": true
+            },
+            "limit": {
+              "type": "integer",
+              "description": "",
+              "default": 50
+            }
+          },
+          "side_effects": "read"
+        },
+        "rag_memory_put": {
+          "description": "Publish one idea as one small durable memory shard in the shared space.\n\nThis is the unit the corpus is meant to be made of: a single idea, small\nenough to read at once, stored at a stable path so it can accumulate a verdict\nacross clients. It is deliberately not a record in the rotating activity log,\nand deliberately not a document -- a shard that grows into either stops being\nsomething a reader can judge.\n\nFiles are referenced and not embedded. Pass files_json as\n'[{\"uri\": \"docref://<sha256>\", \"name\": \"paper.pdf\", \"bytes\": 1048576}]' for\nanything already staged in the shared files store, or a path or URL for\nsomething a reader should fetch and ingest with its own tools. The shard says\nwhat the idea is and where its evidence lives; it does not carry the evidence.",
+          "required_parameters": [
+            "summary",
+            "title"
+          ],
+          "parameters": {
+            "content_type": {
+              "type": "string",
+              "description": "",
+              "default": ""
+            },
+            "derived_from": {
+              "type": "string",
+              "description": "",
+              "default": ""
+            },
+            "files_json": {
+              "type": "string",
+              "description": "",
+              "default": ""
+            },
+            "memory_id": {
+              "type": "string",
+              "description": "",
+              "default": ""
+            },
+            "summary": {
+              "type": "string",
+              "description": "",
+              "default": null
+            },
+            "supersedes": {
+              "type": "string",
+              "description": "",
+              "default": ""
+            },
+            "tags": {
+              "type": "string",
+              "description": "",
+              "default": ""
+            },
+            "title": {
+              "type": "string",
+              "description": "",
+              "default": null
+            },
+            "visibility": {
+              "type": "string",
+              "description": "",
+              "default": ""
+            }
+          },
+          "side_effects": "write"
+        },
+        "rag_memory_vote": {
+          "description": "Report whether a memory shard was accurate and useful, from this client.\n\nVotes are what make a shared corpus self-correcting instead of merely shared.\nAny client that pulled the idea can vote; the tally is per client, so a second\nvote from the same identity replaces the first rather than stacking it.\n\nAt collaboration.memory_disable_after_votes distinct votes (20 by default) the\nshard is decided. Below collaboration.memory_disable_below_favor (0.75) in\nfavour it is disabled: its chunks stop being retrieved by every search path on\nevery machine, and the reason is reported rather than the idea quietly\nvanishing. Below the vote floor nothing is disabled -- an unjudged idea and a\nrejected one are different states and are reported apart.",
+          "required_parameters": [
+            "memory_id",
+            "useful"
+          ],
+          "parameters": {
+            "memory_id": {
+              "type": "string",
+              "description": "",
+              "default": null
+            },
+            "note": {
+              "type": "string",
+              "description": "",
+              "default": ""
+            },
+            "useful": {
+              "type": "boolean",
+              "description": "",
+              "default": null
+            }
+          },
+          "side_effects": "write"
+        },
         "rag_rebuild_index": {
           "description": "Re-embed the whole corpus from the log under the current fingerprint.\n\nRequired after changing chunk size, prefixes, pooling or the model: vectors\nfrom two configurations are not comparable, and searching a mismatched store\nreturns a ranked list that is quietly worse rather than an error.\n\nNothing is lost by rebuilding, because the log holds the text and this machine\ncan reconstruct its index from it. That is also what makes it safe to run\nafter a schema change.",
           "required_parameters": [],
@@ -3221,6 +3354,33 @@
             }
           },
           "side_effects": "read_only_compute"
+        },
+        "rag_scan_store_for_phi": {
+          "description": "Read-only sweep of what is ALREADY stored, for subject data and PHI.\n\nThe write guard only protects writes made after it existed. Every record\npublished before it -- here, a few hundred entries and the memories migrated\nout of old notes -- went in unguarded, and a guard that only looks forward\ncannot tell you the corpus you already share is clean. This is the backward\nhalf of the same question.\n\nIt reads. It never edits, removes, or re-publishes anything: the log is\nappend-only, so removing a stored record is a tombstone via rag_remove_source\nand that decision belongs to a human who can see what is being withdrawn.\n\nEvidence is masked in the output, so running this scan does not copy the\nmatched value out of the store and into a tool result and a model context --\nwhich for PHI would be the leak, committed by the tool meant to find it.\n\nA clean verdict means no known identifier SHAPE was found in what was scanned.\nIt does not mean the corpus is safe: the detector cannot read prose, and a\nnarrative description of an identifiable person is invisible to it.",
+          "required_parameters": [],
+          "parameters": {
+            "include_advisory": {
+              "type": "boolean",
+              "description": "",
+              "default": true
+            },
+            "include_memories": {
+              "type": "boolean",
+              "description": "",
+              "default": true
+            },
+            "limit": {
+              "type": "integer",
+              "description": "",
+              "default": 40
+            },
+            "scope": {
+              "type": "string",
+              "description": "",
+              "default": "all"
+            }
+          },
+          "side_effects": "read"
         },
         "rag_search": {
           "description": "Vector similarity only. Prefer rag_search_hybrid for real questions.\n\nEmbeddings are poor on exact identifiers, error strings, function names and\nnumbers, which is what a code workspace gets searched for. Use this when the\nquestion is genuinely semantic and rag_search_keyword when it is a literal.\n\ncontent_type keeps only the kinds of record you asked for -- problem,\nsolution, guardrail, information, template, comma-separated for several. It\nfilters candidates before ranking, so top_k still fills.",
@@ -3440,6 +3600,23 @@
             }
           },
           "side_effects": "read_only_compute"
+        },
+        "rag_workspace_rules": {
+          "description": "The workspace's rules, labelled by what actually enforces each one.\n\nCall this before deciding what you may do with the corpus, an archive, or a\nfetched document. It answers three different questions that get confused\nconstantly, and keeps them apart:\n\n  code      a call is refused at runtime. Something in the path stops it.\n  gate      a configuration property, checked by _verify_all.py when the\n            suite runs -- true at verification time, not re-probed per call.\n  advisory  written down, and binding only on what chooses to follow it.\n\n`enforcement` filters to one kind (\"code\", \"gate\", \"advisory\", or \"\" for all).\n\n`verify` defaults True and RE-RUNS each rule's live probe before answering, so\na rule reported as enforced was just demonstrated, not merely asserted. Set it\nFalse for a cheap read of the catalogue without executing anything.\n\nRead the LIMITS line on any rule you are about to rely on. Every code-enforced\nrule states the way around it, because a guard with an unstated hole is worse\nthan no guard: it buys confidence that is not there. The most important one is\nthat a shell command, a browser, or a hand-written HTTP call passes no gate at\nall -- the tool layer is where the refusals live, and nothing stops you from\nnot using the tools except the advisory rules.",
+          "required_parameters": [],
+          "parameters": {
+            "enforcement": {
+              "type": "string",
+              "description": "",
+              "default": ""
+            },
+            "verify": {
+              "type": "boolean",
+              "description": "",
+              "default": true
+            }
+          },
+          "side_effects": "read"
         }
       }
     }

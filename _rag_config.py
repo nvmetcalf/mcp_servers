@@ -13,10 +13,62 @@ import os
 import platform
 import re
 import sys
+import urllib.parse
 
 import gpu_plan
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+# Force UTF-8 on the console, because on Windows the default code page is cp1252
+# and a single box-drawing character or smart quote in a tool's output would raise
+# UnicodeEncodeError from inside a print, which surfaces as a failed tool call.
+#
+# It used to be one unconditional line:
+#
+#     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", ...)
+#
+# which made IMPORTING this module raise AttributeError whenever sys.stdout was not
+# a real console stream -- under contextlib.redirect_stdout, pytest's capture, an
+# IDE or MCP host that replaces stdout, or anything that swaps in an io.StringIO.
+# Those objects have no .buffer. Because rag_tools imports this module at its top,
+# the AttributeError propagated out of `import rag_tools` and the whole server
+# failed to start, and the symptom was baffling: the failure names _rag_config
+# line 20, a line about encoding, while what breaks is a RAG server.
+#
+# It showed up here as four guardrail probes reporting their rules BROKEN -- not
+# because any guard had stopped working, but because the probe could not import the
+# module holding it. A verification suite that reports "the PHI guard is broken"
+# when the truth is "I could not load it" is worse than no suite, so the wrapper is
+# now best-effort and cannot raise.
+#
+# Deliberately NOT done at import time on a real console either, where it would
+# still be a global mutation of someone else's stream; it is applied only when the
+# stream is a console we can actually reach, and skipped silently otherwise.
+# The `or ""` is load-bearing and not paranoia. getattr's default applies only when
+# the attribute is ABSENT, and io.StringIO -- what contextlib.redirect_stdout, pytest's
+# capture and an MCP host swap in -- HAS an `encoding` attribute whose value is None,
+# because an in-memory text stream has no encoding to report. So
+# `getattr(sys.stdout, "encoding", "")` returns None, not "", and `.lower()` raises
+# AttributeError: the same import-time crash this block exists to remove, relocated one
+# line up. (io.BytesIO has no encoding attribute at all, so the default would have
+# worked there and the bug would have stayed hidden.) Verified rather than reasoned
+# about: io.StringIO().encoding is None.
+_enc = (getattr(sys.stdout, "encoding", None) or "").lower().replace("-", "")
+if _enc not in ("utf8", "utf_8"):
+    try:
+        _buffer = sys.stdout.buffer
+    except AttributeError:
+        _buffer = None
+    if _buffer is not None:
+        try:
+            # The original stream stays reachable as sys.__stdout__. errors="replace"
+            # is the point: an unencodable character becomes '?', and a mangled glyph
+            # in a log line beats a UnicodeEncodeError inside a tool response.
+            sys.stdout = io.TextIOWrapper(_buffer, encoding="utf-8",
+                                          errors="replace", line_buffering=True)
+        except (AttributeError, ValueError, OSError):
+            # A stdout that has a .buffer but refuses to be wrapped is a stdout we
+            # were not invited to reconfigure. Printing in the ambient encoding is
+            # the lesser harm compared with refusing to import.
+            pass
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 KEYS_THAT_DOCUMENT = ("_note", "_notes", "_about", "_how_to", "_example")
@@ -194,15 +246,328 @@ def build_rerank_argv(cfg, device=None):
     return argv, cwd
 
 
+# ---------------------------------------------------------------------------
+# remote inference endpoints
+#
+# Each model RAG uses -- embedder, reranker, generator -- can be served from
+# another machine instead of being launched locally. The point is not
+# convenience: a laptop cannot hold three GGUF processes and one GPU box can, and
+# the alternative to this feature is people pointing rag_config.json at a bare
+# http:// LAN address with no key, which is exactly the unauthenticated indexing
+# endpoint llama-server warns about on startup. So the remote path is the
+# STRICTER path, not the escape hatch: https is required off-loopback UNLESS the
+# operator sets allow_insecure_remote true for that role, TLS verification is on
+# unless turned off in writing, a credential inside the URL is refused rather than
+# honoured, the key never reaches a report, and a remote role never launches a
+# local process. The cleartext opt-in is per role and must be exactly true; when it
+# is set, the checks that would have refused downgrade to warnings and every report
+# says the traffic is in the clear, so a trusted-LAN deployment is a recorded
+# decision rather than an accident.
+# ---------------------------------------------------------------------------
+
+REMOTE_ROLES = ("embed", "rerank", "generator")
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1", "[::1]")
+
+# llama.cpp's own endpoint paths. base_url must be an ORIGIN because the path is
+# appended per call, but a hand-edited config naturally carries whatever URL was
+# copied out of a curl line, and "host/v1/embeddings" + "/embedding" is a 404 that
+# reads like a broken model rather than a broken URL. Stripping a recognised suffix
+# and warning turns that into a working call plus a note. Only a trailing segment
+# is removed, so a proxy prefix such as "/rag/" survives.
+_REMOTE_ENDPOINT_SUFFIXES = (
+    "/v1/embeddings", "/embedding", "/v1/rerank", "/rerank",
+    "/v1/chat/completions", "/chat/completions", "/v1/models", "/models",
+    "/props", "/health", "/tokenize",
+)
+
+
+def remote_insecure_ok(cfg, role: str) -> bool:
+    """Whether the operator put in writing that this role may run insecure.
+
+    Default False, and only an explicit true counts -- the same rule `enabled`
+    uses, so a hand-edited "false" string cannot open a cleartext path by typo.
+    """
+    return remote_section(cfg, role).get("allow_insecure_remote") is True
+
+
+def remote_base_notes(cfg, role: str) -> list:
+    """Non-fatal facts about a role's base_url, for warnings.
+
+    Kept separate from remote_base() because that function's (value, error)
+    contract is used by the fingerprint, the launcher and the gate; folding notes
+    into it would have meant changing every caller to carry a third thing.
+    """
+    notes = []
+    block = remote_section(cfg, role)
+    raw = str(block.get("base_url") or "").strip()
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return notes
+    path = (parsed.path or "").rstrip("/")
+    suffix = next((s for s in _REMOTE_ENDPOINT_SUFFIXES
+                   if path.lower().endswith(s)), "")
+    if suffix:
+        notes.append(
+            "base_url ended in the endpoint path %r, which was stripped. The path "
+            "is appended per call (/embedding, /v1/rerank, /v1/chat/completions), "
+            "so base_url must be an origin only -- leaving it in would have posted "
+            "to a doubled path" % suffix)
+    if ((parsed.scheme or "").lower() == "http"
+            and parsed.hostname not in LOOPBACK_HOSTS):
+        notes.append(
+            "reaches %s over CLEARTEXT http: every document chunk, query and "
+            "passage this role sends can be read by anything on the network path. "
+            "Permitted because allow_insecure_remote is true%s"
+            % ("%s://%s" % (parsed.scheme, parsed.netloc),
+               "" if remote_insecure_ok(cfg, role)
+               else " -- and it is not, so this endpoint is refused outright"))
+    return notes
+
+
+def remote_section(cfg, role: str) -> dict:
+    """The operator's block for one role, or {} when there is none."""
+    block = (cfg.get("remote_endpoints") or {}).get(role) or {}
+    return block if isinstance(block, dict) else {}
+
+
+def is_remote(cfg, role: str) -> bool:
+    """Whether this role is served from elsewhere. Truthy junk is not enabled."""
+    return remote_section(cfg, role).get("enabled") is True
+
+
+def remote_base(cfg, role: str):
+    """(origin-with-optional-prefix, None) or (None, error).
+
+    Callers append llama.cpp's own paths (/embedding, /props, /v1/rerank), so this
+    must be an origin rather than a full endpoint. A trailing slash is stripped
+    because "host/" + "/embedding" yields "host//embedding", which some proxies
+    answer with a 404 that reads like a broken model instead of a broken URL.
+
+    Plain http off-loopback is refused unless the role sets allow_insecure_remote
+    true. A trailing llama.cpp endpoint path is stripped rather than doubled; both
+    facts are reported by remote_base_notes() so the warning survives the fix.
+    """
+    block = remote_section(cfg, role)
+    raw = str(block.get("base_url") or "").strip()
+    if not raw:
+        return None, ("remote_endpoints.%s.enabled is true but base_url is empty"
+                      % role)
+    if "://" not in raw:
+        return None, ("remote_endpoints.%s.base_url %r has no scheme; write "
+                      "https://host:port" % (role, raw[:80]))
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError as exc:
+        return None, "remote_endpoints.%s.base_url is unparseable: %s" % (role, exc)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return None, ("remote_endpoints.%s.base_url scheme %r is refused; only "
+                      "http and https are supported" % (role, scheme))
+    if parsed.username or parsed.password:
+        # Not a style preference. requests would send it as basic auth on every
+        # call, and a URL is the one thing people paste into issues and chat logs.
+        return None, ("remote_endpoints.%s.base_url embeds credentials; put the "
+                      "key in api_key or api_key_file instead, where it can be "
+                      "redacted" % role)
+    if parsed.query or parsed.fragment:
+        return None, ("remote_endpoints.%s.base_url carries a query or fragment; "
+                      "this must be an origin, because the path is appended per "
+                      "call" % role)
+    if not parsed.netloc:
+        return None, "remote_endpoints.%s.base_url has no host" % role
+    if (scheme == "http" and parsed.hostname not in LOOPBACK_HOSTS
+            and not remote_insecure_ok(cfg, role)):
+        return None, ("remote_endpoints.%s.base_url is plain http to a non-loopback "
+                      "host. Document text and queries leave this machine through "
+                      "that endpoint; use https, or set allow_insecure_remote true "
+                      "on this role to accept cleartext on a network you trust."
+                      % role)
+    origin = "%s://%s" % (scheme, parsed.netloc)
+    path = (parsed.path or "").rstrip("/")
+    # The most common hand-edit is pasting the full curl URL in, and doubling the
+    # path fails as a 404 that reads like a broken model. Strip the recognised
+    # endpoint suffix; remote_base_notes() says so rather than fixing it silently.
+    suffix = next((s for s in _REMOTE_ENDPOINT_SUFFIXES
+                   if path.lower().endswith(s)), "")
+    if suffix:
+        path = path[: -len(suffix)]
+    return origin + path, None
+
+
+def remote_key(cfg, role: str) -> str:
+    """The bearer token for a role. NEVER put this in a report, log or error.
+
+    remote_report() is the function that may be returned to a caller; this one
+    exists to build an Authorization header and for nothing else.
+    """
+    block = remote_section(cfg, role)
+    key = str(block.get("api_key") or "").strip()
+    if key:
+        return key
+    path = str(block.get("api_key_file") or "").strip()
+    if not path:
+        return ""
+    try:
+        with io.open(resolve(cfg, path), encoding="utf-8") as handle:
+            return handle.read().strip()
+    except OSError:
+        return ""
+
+
+def remote_key_gap(cfg, role: str) -> str:
+    """Why no key could be obtained, naming the file but never its contents.
+
+    An unreadable key file must not read as "no key configured": the request then
+    goes out unauthenticated, comes back 401, and gets debugged as a broken
+    endpoint for an hour.
+    """
+    block = remote_section(cfg, role)
+    if str(block.get("api_key") or "").strip():
+        return ""
+    path = str(block.get("api_key_file") or "").strip()
+    if not path:
+        return "no api_key and no api_key_file"
+    resolved = resolve(cfg, path)
+    if not os.path.isfile(resolved):
+        return "api_key_file %s does not exist" % resolved
+    if not os.access(resolved, os.R_OK):
+        return "api_key_file %s is not readable" % resolved
+    try:
+        with io.open(resolved, encoding="utf-8", errors="replace") as handle:
+            body = handle.read().strip()
+    except OSError as exc:
+        return "api_key_file %s could not be read: %s" % (resolved, exc)
+    if not body:
+        return "api_key_file %s is empty" % resolved
+    return ""
+
+
+def remote_verify_tls(cfg, role: str) -> bool:
+    """TLS verification, defaulting ON. Only an explicit false turns it off."""
+    return remote_section(cfg, role).get("verify_tls", True) is not False
+
+
+def remote_report(cfg, role: str) -> dict:
+    """What may be shown to a caller: where the role points, never the secret."""
+    block = remote_section(cfg, role)
+    enabled = is_remote(cfg, role)
+    # A role that is not enabled reports no endpoint problem. Computing the base
+    # URL regardless produced the confusing report the first version had: a healthy
+    # local config claimed "enabled is true but base_url is empty" for a role nobody
+    # had enabled, which reads as a fault in the config rather than the absence of
+    # one.
+    base, error = remote_base(cfg, role) if enabled else ("", "")
+    has_key = bool(remote_key(cfg, role))
+    parts = urllib.parse.urlsplit(base) if base else None
+    cleartext = bool(parts) and parts.scheme == "http" \
+        and parts.hostname not in LOOPBACK_HOSTS
+    return {
+        "mode": "remote" if enabled else "local",
+        "base_url": base or "",
+        "base_url_error": error or "",
+        # Both of these exist so a report can say out loud that corpus text is in
+        # the clear. A reader who only sees base_url cannot tell a trusted-LAN http
+        # endpoint from an https one, and the whole point of the opt-in is that the
+        # decision stays visible after it has been made.
+        "cleartext": cleartext,
+        "insecure_allowed": remote_insecure_ok(cfg, role),
+        "api_key_configured": has_key,
+        "api_key_source": ("api_key"
+                           if str(block.get("api_key") or "").strip()
+                           else "api_key_file"
+                           if str(block.get("api_key_file") or "").strip()
+                           else "none"),
+        "verify_tls": remote_verify_tls(cfg, role),
+        "model_declared": str(block.get("model") or ""),
+        "dimension_declared": int(block.get("dimension") or 0),
+    }
+
+
+def remote_problems(cfg):
+    """(errors, warnings) for every enabled remote role."""
+    errors, warnings = [], []
+    for role in REMOTE_ROLES:
+        if not is_remote(cfg, role):
+            continue
+        base, error = remote_base(cfg, role)
+        if error:
+            errors.append("remote_endpoints.%s: %s" % (role, error))
+            continue
+        parts = urllib.parse.urlsplit(base)
+        loopback = (parts.hostname or "") in LOOPBACK_HOSTS
+        # An operator who opted a role into cleartext has already accepted that the
+        # text is exposed. Leaving the sibling checks as errors would refuse a
+        # deployment whose transport they had just chosen, and the reported finding
+        # would be "no bearer token" rather than the exposure they signed up for. So
+        # the three downgrade together, and the warning names the exposure plainly.
+        insecure = remote_insecure_ok(cfg, role)
+        for note in remote_base_notes(cfg, role):
+            warnings.append("remote_endpoints.%s: %s" % (role, note))
+        if not remote_key(cfg, role):
+            message = ("remote_endpoints.%s points at %s with no usable bearer "
+                       "token (%s)" % (role, base, remote_key_gap(cfg, role)))
+            # Loopback can be a local llama-server started without --api-key,
+            # which is normal. Anywhere else, an unauthenticated endpoint that
+            # embeds your corpus is an error rather than a preference.
+            if loopback:
+                warnings.append(message + "; acceptable only because the host is "
+                                "loopback")
+            elif insecure:
+                warnings.append(
+                    message + "; accepted because allow_insecure_remote is true, "
+                    "which also means any host on this network can call the "
+                    "endpoint, not only read what crosses it")
+            else:
+                errors.append(message)
+        if not remote_verify_tls(cfg, role):
+            if parts.scheme == "https" and not loopback and not insecure:
+                errors.append(
+                    "remote_endpoints.%s sets verify_tls false on an https "
+                    "endpoint. Document text and queries are sent there, so an "
+                    "unverified certificate means any machine between here and it "
+                    "can read them and answer whatever it likes" % role)
+            else:
+                warnings.append("remote_endpoints.%s sets verify_tls false" % role)
+        if role == "embed":
+            declared = int(remote_section(cfg, role).get("dimension") or 0)
+            _name, prof, _err = active_profile(cfg)
+            profile_dim = int((prof or {}).get("dimension") or 0)
+            if not declared:
+                errors.append(
+                    "remote_endpoints.embed has no dimension. The store's "
+                    "fingerprint needs it: a remote model cannot be stat'd the way "
+                    "a local GGUF can, and two vector lengths in one index is a "
+                    "corruption nothing would notice until a search returned "
+                    "nonsense")
+            elif profile_dim and declared != profile_dim:
+                errors.append("remote_endpoints.embed.dimension is %s while the "
+                              "active profile declares %s"
+                              % (declared, profile_dim))
+        if not str(remote_section(cfg, role).get("model") or "").strip():
+            warnings.append(
+                "remote_endpoints.%s declares no model name. Nothing can tell that "
+                "the endpoint was swapped for one running different weights, and "
+                "every stored vector silently means something else" % role)
+    return errors, warnings
+
+
 def validate(cfg):
     """Return (errors, warnings). Anything that would make the pipeline quietly
     wrong is an error; anything merely inadvisable is a warning."""
     errors, warnings = [], []
+    remote = {role: is_remote(cfg, role) for role in REMOTE_ROLES}
 
+    # A role served from elsewhere needs no local binary, and demanding one would
+    # make a working remote config report an error about a file it never reads. The
+    # reranker shares the embedder's build, so a local binary is needed unless every
+    # role that would use one is remote.
+    needs_binary = (not remote["embed"]) or (
+        rerank_section(cfg).get("enabled") and not remote["rerank"])
     binary, how = chosen_binary(cfg)
-    if not binary:
+    if needs_binary and not binary:
         errors.append("llama_server: %s" % how)
-    elif not os.path.isfile(binary):
+    elif needs_binary and binary and not os.path.isfile(binary):
         errors.append("llama-server binary not found: %s (from %s)" % (binary, how))
 
     profile, prof, err = active_profile(cfg)
@@ -210,7 +575,12 @@ def validate(cfg):
         errors.append(err)
     else:
         model = resolve(cfg, prof.get("path"))
-        if not model:
+        if remote["embed"]:
+            # The weights live behind the endpoint, so there is nothing local to
+            # read. The dimension the remote block declares is what the store's
+            # fingerprint is built from, instead of a GGUF header.
+            pass
+        elif not model:
             errors.append("profile %s has no path" % profile)
         elif not os.path.isfile(model):
             errors.append("model not found: %s" % model)
@@ -255,7 +625,11 @@ def validate(cfg):
         errors.append("llama_server.port %r is out of range" % port)
 
     gen = cfg.get("generator", {}) or {}
-    if gen.get("enabled"):
+    if gen.get("enabled") and remote["generator"]:
+        # Served from elsewhere; remote_problems() checks the endpoint, and a
+        # local GGUF is not required to answer a chat request over HTTPS.
+        pass
+    elif gen.get("enabled"):
         if not (gen.get("model") or "").strip():
             errors.append("generator.enabled but generator.model is blank")
         if int(gen.get("port") or 0) == port:
@@ -263,7 +637,11 @@ def validate(cfg):
                           "separate processes and cannot share one")
 
     rr = rerank_section(cfg)
-    if rr.get("enabled"):
+    if rr.get("enabled") and remote["rerank"]:
+        # Nothing local to load, no port to collide with, no host to warn about:
+        # remote_problems() owns every check on a role served from elsewhere.
+        pass
+    elif rr.get("enabled"):
         rmodel = resolve(cfg, rr.get("model_path"))
         if not rmodel:
             errors.append("retrieval.rerank.enabled is true but model_path is "
@@ -297,6 +675,28 @@ def validate(cfg):
         warnings.append("security.deny_globs is empty; indexing will happily copy "
                         "credentials into a plaintext store")
 
+    # A disabled PHI guard is a security posture change, not a tuning knob, so it
+    # is surfaced on every rag_validate_config rather than sitting unread in a
+    # JSON file. The guard defaults on, so a config written before the block
+    # existed gets no warning -- only an explicit opt-out does.
+    _pg = ((cfg.get("security") or {}).get("phi_guard") or {})
+    if _pg.get("enabled") is False:
+        warnings.append("security.phi_guard.enabled is false: subject data and "
+                        "HIPAA identifiers will be written to the shared corpus "
+                        "and copied to every contributor's index. Only set this "
+                        "if the corpus provably holds no human-subject material")
+    elif _pg.get("rules_off"):
+        warnings.append("security.phi_guard.rules_off disables %d PHI rule(s): "
+                        "%s. Run rag_scan_store_for_phi to see what they had been "
+                        "catching" % (len(_pg["rules_off"]),
+                                      ", ".join(str(r) for r in
+                                                _pg["rules_off"])))
+    if _pg.get("scan_private") is False:
+        warnings.append("security.phi_guard.scan_private is false: private notes "
+                        "will keep subject identifiers in this machine's "
+                        "plaintext local store, where they are still retrieved "
+                        "back into context")
+
     rt = cfg.get("runtime", {}) or {}
     ub = int(rt.get("ubatch_size") or 0)
     if ub and ub > int(rt.get("context_tokens") or 0):
@@ -305,6 +705,13 @@ def validate(cfg):
     if want and ub < want:
         warnings.append("ubatch_size %s is below 2x multimodal.image_max_tokens; "
                         "llama-server will silently lower the vision budget" % ub)
+
+    # Remote endpoints are validated last and additively, so a config that is fine
+    # locally is never newly broken by this feature -- and one that points a role
+    # at another machine is held to a stricter bar than a loopback daemon is.
+    r_errors, r_warnings = remote_problems(cfg)
+    errors.extend(r_errors)
+    warnings.extend(r_warnings)
 
     return errors, warnings
 

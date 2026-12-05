@@ -62,6 +62,39 @@ NEW_SIDE_EFFECTS = {
     # writes only the local store, and dry_run defaults to True so the write is
     # opt-in rather than the default path.
     "rag_backfill_content_type": "write",
+    # Writes one small JSONL into <shared_root>/memories (or spools it locally when
+    # the share is dark) and applies it to the local index. Same shape as
+    # rag_contribute_note, so the same value: a reader deciding what a tool may
+    # touch should not have to learn a new word for "publishes something".
+    "rag_memory_put": "write",
+    # Appends one memory_vote record to this machine's own shard. It changes a
+    # verdict and not anybody's content, but it is still a write to the shared log,
+    # and calling a log append "read" would make the field useless for anyone
+    # reasoning about what a call does to the corpus.
+    "rag_memory_vote": "write",
+    "rag_memory_list": "read",
+    # Reads this machine's SQLite index AND every memory shard file on the share,
+    # and writes nothing at all. "read" and not "read_only_compute": the latter is
+    # the vocabulary's word for pure computation over its arguments, and this opens
+    # a database and walks a directory tree. Declaring it as compute would tell a
+    # reader the tool cannot touch the corpus when the honest statement is that it
+    # reads all of it and mutates none of it.
+    "rag_scan_store_for_phi": "read",
+    # Same reasoning: it inspects a draft string the caller already holds and
+    # touches neither the log, the index, nor the network.
+    "rag_check_deidentification": "read",
+    # Reads rag_config.json, several server source files, and the registered tool
+    # table, and writes nothing. "read" rather than "none" on purpose: with
+    # verify=True it also EXECUTES in-process guard probes, so a reader weighing
+    # what a call costs needs to know it does real work against the tree. It still
+    # opens no socket and mutates no file, so it is not network, write, or
+    # subprocess -- a probe calling phi_guard.scan_record() is a function call in
+    # this process, not a child process.
+    "rag_workspace_rules": "read",
+    # The machine-readable form of the same catalogue, same probes, same cost, same
+    # nothing-written guarantee. Same value for the same reason; giving the two
+    # siblings different words would imply a difference that is not there.
+    "rag_guardrail_notes": "read",
 }
 
 GENERATED_BY = "_generate_registry.py (live stdio tools/list per server)"
@@ -224,7 +257,22 @@ def apply_additions(registry: dict, live: dict):
     return changed, undeclared
 
 
-def render(registry: dict) -> bytes:
+def newline_of(raw: bytes) -> str:
+    """The line ending a file actually uses.
+
+    The generator emits CRLF and this registry was stored with LF, so comparing
+    the two with a hardcoded split("\\r\\n") measured the entire file as a single
+    "line" and reported a rewrite of 3551 lines out of a 1-line file. Two things
+    were wrong with that: the guard could not see real drift, and the write it was
+    refusing really would have been unreviewable -- because it would have flipped
+    every line ending in the file. So the convention is read from the file and
+    honoured, which keeps the guard measuring content changes instead of newline
+    style.
+    """
+    return "\r\n" if b"\r\n" in raw[:4096] else "\n"
+
+
+def render(registry: dict, newline: str = "\r\n") -> bytes:
     registry.setdefault("system_metadata", {})
     registry["system_metadata"]["total_tools"] = sum(
         m.get("tool_count", 0) for m in (registry.get("servers") or {}).values())
@@ -233,12 +281,15 @@ def render(registry: dict) -> bytes:
         datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     registry["system_metadata"]["generated_by"] = GENERATED_BY
     text = json.dumps(registry, indent=2, ensure_ascii=False,
-                      sort_keys=False).replace("\n", "\r\n") + "\r\n"
+                      sort_keys=False).replace("\n", newline) + newline
     return text.encode("utf-8")
 
 
 def main() -> int:
     check = "--check" in sys.argv
+    # See the `real` loop below for what this permits and why it is opt-in.
+    accept_desc = "--accept-descriptions" in sys.argv
+    refresh = []
     gate = gl.main_gate("_generate_registry.py %s" % ("--check" if check else "--write"))
     path = _workspace.registry_path()
     if not os.path.isfile(path):
@@ -261,14 +312,44 @@ def main() -> int:
 
     added, removed, real, _cosmetic = diff_against(registry, live)
     for server, name in added:
-        gate.fail("%s registers %s live but the registry file does not list it, and "
-                  "the rules treat an unlisted tool as one that does not exist"
-                  % (server, name))
+        # A live tool missing from the file is drift in --check, which is the gate
+        # that catches a tool shipping undocumented. In rebuild mode it is the
+        # entire job: apply_additions below exists to add exactly these, and
+        # NEW_SIDE_EFFECTS exists to describe them. Failing here in both modes made
+        # the additive write path unreachable for the one case it was written for --
+        # a new tool could never be added, because adding it required it to already
+        # be there.
+        if check:
+            gate.fail("%s registers %s live but the registry file does not list it, "
+                      "and the rules treat an unlisted tool as one that does not "
+                      "exist" % (server, name))
+        else:
+            gate.note("%s: %s is live and is being added" % (server, name))
     for server, name in removed:
         gate.fail("%s lists %s but the live server does not offer it" % (server, name))
     for server, name, keys in real:
-        gate.fail("%s: %s differs from the live schema in %s"
-                  % (server, name, ", ".join(keys)))
+        # A drifted description means the docstring and the registry disagree, and
+        # the docstring wins -- the registry's own note says it is generated and must
+        # not be hand-edited. But silently overwriting prose on every write would
+        # also mean a docstring typo propagates into the file that rules and skills
+        # are checked against, with nobody noticing. So --check always fails, and
+        # --write only refreshes when told to, in the direction that was verified.
+        #
+        # side_effects is never refreshed by the flag. It is not in tools/list, so
+        # "live" has no opinion on it; the only source is a human deciding, and
+        # letting the flag overwrite it would quietly reset those decisions.
+        if not check and accept_desc and "side_effects" not in keys:
+            refresh.append((server, name, keys))
+            continue
+        hint = "" if check else (
+            " (if the code is the newer side, re-run with --accept-descriptions; "
+            "that refreshes description/parameters from the live server and never "
+            "touches side_effects)"
+            if "side_effects" not in keys else
+            " (side_effects is not in tools/list, so only a human can settle it -- "
+            "edit the registry entry by hand)")
+        gate.fail("%s: %s differs from the live schema in %s%s"
+                  % (server, name, ", ".join(keys), hint))
 
     declared_total = registry.get("system_metadata", {}).get("total_tools")
     actual_total = sum(m.get("tool_count", 0) for m in servers.values())
@@ -293,9 +374,28 @@ def main() -> int:
     if not gate.ok:
         gate.abort("refusing to write the registry while the checks above are open")
 
-    new_bytes = render(working)
-    old_lines = original_bytes.decode("utf-8").split("\r\n")
-    new_lines = new_bytes.decode("utf-8").split("\r\n")
+    if refresh:
+        # Rebuilt through entry_from rather than patched field by field, so the
+        # refreshed row is in the same normalised shape as a freshly added one --
+        # stripped docstring, sorted parameters. A half-refreshed row would read as a
+        # second formatting convention inside one file.
+        by_server = {server: {t["name"]: t for t in tools}
+                     for server, tools in live.items()}
+        for server, name, keys in refresh:
+            meta = working["servers"].setdefault(server, {"tools": {}, "tool_count": 0})
+            known = meta.setdefault("tools", {})
+            prior = known.get(name)
+            tool = by_server.get(server, {}).get(name)
+            if prior is None or tool is None:
+                continue  # added or removed this run; those paths already handled it
+            known[name] = entry_from(tool, prior)
+            gate.note("%s: %s refreshed from live in %s"
+                      % (server, name, ", ".join(keys)))
+
+    convention = newline_of(original_bytes)
+    new_bytes = render(working, convention)
+    old_lines = original_bytes.decode("utf-8").split(convention)
+    new_lines = new_bytes.decode("utf-8").split(convention)
     diff = [d for d in difflib.unified_diff(old_lines, new_lines, n=0)
             if d.startswith(("+", "-")) and not d.startswith(("+++", "---"))]
     if len(diff) > MAX_CHANGED_LINES:

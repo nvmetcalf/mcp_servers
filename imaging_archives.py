@@ -43,6 +43,10 @@ import hashlib
 # size. Importing content_safety also builds its MCPServer, which stays inert
 # unless that module is the one run as a server.
 from content_safety import safe_extract_archive
+# Default-off switch for this whole server. See archive_gate.py: the
+# refusal has to happen here, on every call, because the settings-file
+# `disabled` flag binds one client's launch and nothing else.
+import archive_gate
 import zipfile
 import requests
 from urllib.parse import quote, urlparse
@@ -181,6 +185,7 @@ def _project(records: list, columns: list) -> list:
 
 
 @mcp.tool()
+@archive_gate.guard('xnat')
 def xnat_establish_connection(vault_path: str = "") -> str:
     """
     Decrypt the local credential vault and open an authenticated XNAT session.
@@ -266,6 +271,7 @@ def xnat_establish_connection(vault_path: str = "") -> str:
 
 
 @mcp.tool()
+@archive_gate.guard('xnat')
 def xnat_list_project_hierarchy(
     target_level: str, parent_id: str = "", limit: int = 100
 ) -> str:
@@ -315,6 +321,7 @@ def xnat_list_project_hierarchy(
 
 
 @mcp.tool()
+@archive_gate.guard('xnat')
 def xnat_get_session_scans_manifest(experiment_id: str) -> str:
     """
     List the scans attached to an XNAT experiment, trimmed to the useful fields.
@@ -343,6 +350,7 @@ def xnat_get_session_scans_manifest(experiment_id: str) -> str:
 
 
 @mcp.tool()
+@archive_gate.guard('xnat')
 def xnat_query_custom_metadata_fields(
     project_id: str, subject_id: str = "", extra_columns: str = ""
 ) -> str:
@@ -385,6 +393,7 @@ def xnat_query_custom_metadata_fields(
 
 
 @mcp.tool()
+@archive_gate.guard('xnat')
 def xnat_download_scan_resources(
     experiment_id: str, scan_id: str,
     resource_label: str = "NIFTI", dest_dir: str = "./xnat_downloads"
@@ -489,6 +498,7 @@ def _error_body(response, limit: int = 400) -> str:
 
 
 @mcp.tool()
+@archive_gate.guard('xnat')
 def xnat_upload_imaging_resource(
     experiment_id: str, scan_id: str, local_file_path: str,
     resource_label: str = "PROCESSED",
@@ -557,6 +567,7 @@ def xnat_upload_imaging_resource(
 
 
 @mcp.tool()
+@archive_gate.guard('xnat')
 def xnat_verify_resource_integrity(
     experiment_id: str, scan_id: str,
     resource_label: str, local_file_path: str
@@ -619,6 +630,7 @@ def xnat_verify_resource_integrity(
 
 
 @mcp.tool()
+@archive_gate.guard('xnat')
 def xnat_trigger_archive_automation(
     pipeline_name: str, experiment_id: str, dry_run: bool = False
 ) -> str:
@@ -743,6 +755,7 @@ def _probe_session(session) -> dict:
 
 
 @mcp.tool()
+@archive_gate.guard('loni')
 def loni_establish_portal_session(login_url: str = "") -> str:
     """
     Authenticate against LONI IDA and cache the session for later downloads.
@@ -845,6 +858,7 @@ def loni_establish_portal_session(login_url: str = "") -> str:
 
 
 @mcp.tool()
+@archive_gate.guard('loni')
 def loni_parse_download_manifest(manifest_csv_path: str) -> str:
     """
     Turn a LONI dashboard 'export search results' CSV into a download queue.
@@ -900,6 +914,7 @@ def loni_parse_download_manifest(manifest_csv_path: str) -> str:
 
 
 @mcp.tool()
+@archive_gate.guard('loni')
 def loni_download_volume_package(
     subject_id: str, scan_id: str, dest_dir: str = "./loni_downloads"
 ) -> str:
@@ -1005,6 +1020,7 @@ def _inside(directory: str, candidate: str) -> bool:
 
 
 @mcp.tool()
+@archive_gate.guard('loni')
 def loni_extract_and_verify_package(
     archive_zip_path: str, extract_dest_dir: str = "./loni_extracted"
 ) -> str:

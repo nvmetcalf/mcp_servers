@@ -70,7 +70,7 @@
       "args": [
         "Z:/Projects/mcp_servers/imaging_archives.py"
       ],
-      "disabled": false,
+      "disabled": true,
       "alwaysAllow": []
     },
     "environment": {

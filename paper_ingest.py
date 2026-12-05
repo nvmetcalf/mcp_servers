@@ -142,12 +142,35 @@ def _declared_length(response):
     return value if value >= 0 else None
 
 
-def _discard(path: str) -> None:
-    """Remove a partial file, quietly. A refused download leaves nothing behind."""
-    try:
-        os.remove(path)
-    except OSError:
-        pass
+def _discard(path: str, attempts: int = 6, pause: float = 0.05):
+    """Remove a partial file. Returns None, or the reason it could not be removed.
+
+    The retry is not decoration and neither is the return value. On Windows a delete
+    fails with PermissionError for as long as any other handle holds the file -- a
+    search indexer, an antivirus scan, a stat from a monitoring thread -- and that
+    window is milliseconds wide, so a second attempt usually succeeds. The previous
+    version tried exactly once and then `except OSError: pass`, which meant the
+    docstring's promise ("a refused download leaves nothing behind") was false in
+    precisely the case it mattered: a partial body stayed on disk and the refusal
+    payload still read as though cleanup had happened.
+
+    Returning the failure rather than hiding it lets the caller say so. A silently
+    swallowed delete error is how a scratch file becomes invisible debris that nobody
+    can attribute, which is the same class of bug as a cap that reports the right
+    number while buffering everything.
+    """
+    last = None
+    for attempt in range(attempts):
+        try:
+            os.remove(path)
+            return None
+        except FileNotFoundError:
+            return None  # already absent, which is the outcome that was wanted
+        except OSError as exc:
+            last = exc
+            if attempt < attempts - 1:
+                time.sleep(pause)
+    return "%s: %s" % (type(last).__name__, last)
 
 
 def _looks_like_html(raw: bytes) -> bool:
@@ -751,7 +774,20 @@ def download_paper_pdf(url: str, output_dir: str = "./research_pdfs",
             os.replace(temp_path, side)
             payload["kept_payload"] = side
         else:
-            _discard(temp_path)
+            stuck = _discard(temp_path)
+            if stuck:
+                # Say it rather than let the payload imply a clean-up that did not
+                # happen. The refusal is still the correct verdict -- the body really
+                # did breach the cap -- but the caller now knows a partial file is
+                # sitting in out_dir and can delete it, instead of discovering it as
+                # unattributable debris weeks later.
+                payload["leftover_temp_file"] = temp_path
+                payload["cleanup_problem"] = stuck
+                payload["cleanup_note"] = (
+                    "the partial download could not be deleted, so %s exists and is "
+                    "NOT a usable document. Delete it. This is reported because a "
+                    "refusal that silently leaves a file behind is indistinguishable "
+                    "from one that cleaned up." % temp_path)
         return json.dumps(payload, indent=2)
 
     if cap_trip:

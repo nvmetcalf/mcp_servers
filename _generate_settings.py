@@ -34,6 +34,53 @@ OUT = "cline_mcp_settings.json"
 ANCHOR = "The block below is the source of truth"
 OPTIONAL_SERVER = "imaging-archives"
 
+# The variable that re-enables the archive tools, and the field that must agree
+# with it. Both live here so this file, archive_gate.py and the docs cannot drift
+# into describing three different opt-ins.
+ENABLE_ENV = "MCP_ENABLE_IMAGING_ARCHIVES"
+
+
+def archives_problems(where, entry):
+    """Invariants on the archive entry, in place of equality with the doc.
+
+    The documented block always shows the safe default, so this entry is the one
+    that is ALLOWED to differ from it: a machine that opted in has a file that
+    deliberately disagrees with the doc. Comparing it for equality would either
+    fail that machine or, if the doc were updated to match, advertise live archive
+    access to everyone who reads the doc. So the check is not "same as the doc" but
+    "internally honest", and the two failure modes it catches are both real:
+
+      disabled false with no opt-in  -- archives are reachable and nothing in the
+          file says so. The next reader cannot tell whether that was chosen or is
+          a leftover, which is how a temporary enable outlives the session.
+      disabled true with the opt-in  -- a self-contradictory entry. The client
+          hides the tools while the server would answer if it were ever launched,
+          so the file reads as off and behaves as on.
+      no disabled key at all         -- absent means enabled to every client that
+          has no opinion, so the safe state must be written down, not implied.
+    """
+    problems = []
+    disabled = entry.get("disabled")
+    env = entry.get("env") or {}
+    opted = bool(str(env.get(ENABLE_ENV) or "").strip())
+    if disabled is None:
+        problems.append(("%s.%s.disabled" % (where, OPTIONAL_SERVER),
+                         "no disabled key; the archive server is reachable by "
+                         "default, and defaulting to reachable is the one thing "
+                         "this entry must state explicitly"))
+    elif disabled is True and opted:
+        problems.append(("%s.%s.env.%s" % (where, OPTIONAL_SERVER, ENABLE_ENV),
+                         "present while disabled is true; the client hides the "
+                         "tools but the server would answer if launched, so the "
+                         "entry says off and means on"))
+    elif disabled is False and not opted:
+        problems.append(("%s.%s.disabled" % (where, OPTIONAL_SERVER),
+                         "false with no %s, so the archive tools are reachable "
+                         "with nothing in the file recording that anyone chose it"
+                         % ENABLE_ENV))
+    return problems
+
+
 
 def doc_block(text: str):
     """The first balanced {...} JSON object at column 0 after the anchor line."""
@@ -86,6 +133,21 @@ def shape_of(names):
     return "no-archives"
 
 
+def archives_mode(servers) -> str:
+    """'absent', 'disabled' or 'enabled' -- reported beside the shape everywhere.
+
+    'full' vs 'no-archives' no longer answers the question anyone actually asks,
+    which is whether this machine can reach a subject-data archive.
+    """
+    entry = (servers or {}).get(OPTIONAL_SERVER)
+    if entry is None:
+        return "absent"
+    env = entry.get("env") or {}
+    if entry.get("disabled") is False and str(env.get(ENABLE_ENV) or "").strip():
+        return "enabled"
+    return "disabled"
+
+
 def compare(want, have):
     """[(what, detail)] of every difference a client would actually obey."""
     problems = []
@@ -98,7 +160,16 @@ def compare(want, have):
         if not isinstance(left, dict) or not isinstance(right, dict):
             problems.append(("entry is not an object", name))
             continue
+        if name == OPTIONAL_SERVER:
+            problems.extend(archives_problems("doc", left))
+            problems.extend(archives_problems("file", right))
         for field in sorted(set(left) | set(right)):
+            if name == OPTIONAL_SERVER and field in ("disabled", "env"):
+                # Compared by invariant instead: a machine that opted in to the
+                # archives is supposed to differ from the documented default here,
+                # and equality would either punish that or push the doc into
+                # advertising live archive access. command/args still compared.
+                continue
             if field == "env":
                 problems.extend(compare_env(name, left.get("env"),
                                             right.get("env")))
@@ -195,15 +266,58 @@ def selftest() -> str:
         raise AssertionError("full shape misread")
     if shape_of(["alpha-tools"]) != "no-archives":
         raise AssertionError("no-archives shape misread")
+
+    # The archive entry is the one field compared by invariant rather than by
+    # equality, so its detector needs its own controls: an invariant nobody
+    # demonstrated firing is a claim that the file is checked.
+    good_off = {"disabled": True, "alwaysAllow": []}
+    # Same fields on both sides except the two the invariant governs. A fixture
+    # that differs in anything else reports drift for the wrong reason, and the
+    # control below would then be proving that compare() catches unrelated
+    # differences instead of proving that it tolerates a legitimate opt-in.
+    good_on = {"disabled": False, "alwaysAllow": [], "env": {ENABLE_ENV: "1"}}
+    if archives_problems("file", good_off):
+        raise AssertionError("the safe default was rejected: %r"
+                             % archives_problems("file", good_off))
+    if archives_problems("file", good_on):
+        raise AssertionError("a recorded opt-in was rejected: %r"
+                             % archives_problems("file", good_on))
+    for label, bad in (
+            ("no disabled key", {"alwaysAllow": []}),
+            ("off but opted in", {"disabled": True,
+                                  "env": {ENABLE_ENV: "1"}}),
+            ("on with no record", {"disabled": False, "env": {}}),
+            ("on with a blank opt-in", {"disabled": False,
+                                        "env": {ENABLE_ENV: ""}})):
+        if not archives_problems("file", bad):
+            raise AssertionError("archive invariant missed %s" % label)
+    for label, servers, want_mode in (
+            ("absent", {"alpha-tools": {}}, "absent"),
+            ("disabled", {OPTIONAL_SERVER: good_off}, "disabled"),
+            ("enabled", {OPTIONAL_SERVER: good_on}, "enabled")):
+        if archives_mode(servers) != want_mode:
+            raise AssertionError("archives_mode wrong for %s: %s"
+                                 % (label, archives_mode(servers)))
+    # An opted-in file must not be reported as differing from the doc, or the gate
+    # would fail every machine that legitimately enabled the archives.
+    doc_servers = {OPTIONAL_SERVER: dict(good_off)}
+    file_servers = {OPTIONAL_SERVER: dict(good_on)}
+    if compare(doc_servers, file_servers):
+        raise AssertionError("a legitimate opt-in was reported as drift: %r"
+                             % compare(doc_servers, file_servers))
     return ("parsed the documented block; caught a moved path, a removed server, an "
-            "invented server and an emptied env variable; kept the planted secret out "
-            "of its own output")
+            "invented server and an emptied env variable; kept the planted secret "
+            "out of its own output; caught an archive entry with no disabled key, "
+            "one switched off while carrying the opt-in, and one enabled with "
+            "nothing recording the choice, while accepting both the safe default "
+            "and a recorded opt-in as drift-free")
 
 
 def main() -> int:
     argv = sys.argv[1:]
     check_only = "--check" in argv
     no_archives = "--no-archives" in argv
+    enable_archives = "--enable-archives" in argv
     gate = gl.Gate("_generate_settings.py")
     gate.run_selftest(selftest)
 
@@ -224,6 +338,30 @@ def main() -> int:
     for name in sorted(set(want) - declared):
         gate.fail("%s's documented block names %s, which no server list defines"
                   % (DOC, name))
+
+    # The documented block is the block every reader copies, so it must show the
+    # safe default. A machine that wants the archives opts in on its own file with
+    # --enable-archives; the doc never opts in on the reader's behalf.
+    doc_entry = want.get(OPTIONAL_SERVER)
+    if doc_entry is not None and doc_entry.get("disabled") is not True:
+        gate.fail("%s's documented block leaves %s enabled. This block is copied "
+                  "verbatim into every new checkout, so an enabled archive server "
+                  "here means every machine that follows the doc starts with "
+                  "subject-data access switched on" % (DOC, OPTIONAL_SERVER))
+
+    if doc_entry is not None:
+        if enable_archives:
+            doc_entry["disabled"] = False
+            doc_entry.setdefault("env", {})[ENABLE_ENV] = "1"
+            gate.note("%s enabled for THIS machine by --enable-archives (%s=1). %s "
+                      "still documents the safe default, and --check accepts the "
+                      "difference because the entry records the choice"
+                      % (OPTIONAL_SERVER, ENABLE_ENV, DOC))
+        else:
+            # Written, not merely expected: a stale opt-in left in the doc block by
+            # an earlier experiment would otherwise be copied forward forever.
+            doc_entry["disabled"] = True
+            (doc_entry.get("env") or {}).pop(ENABLE_ENV, None)
 
     if no_archives:
         want = {k: v for k, v in want.items() if k != OPTIONAL_SERVER}
@@ -251,8 +389,8 @@ def main() -> int:
     if not check_only:
         with io.open(out_path, "w", encoding="utf-8", newline="\r\n") as handle:
             handle.write(payload)
-        gate.summary("wrote %s (%d servers, shape=%s)"
-                     % (OUT, len(want), shape))
+        gate.summary("wrote %s (%d servers, shape=%s, archives=%s)"
+                     % (OUT, len(want), shape, archives_mode(want)))
         return gate.emit()
 
     if not os.path.isfile(out_path):
@@ -276,8 +414,9 @@ def main() -> int:
         gate.fail("... and %d more field differences" % (len(problems) - 40))
 
     if gate.ok:
-        gate.summary("%s matches the documented block (%d servers, shape=%s)"
-                     % (OUT, len(have), shape))
+        gate.summary("%s matches the documented block (%d servers, shape=%s, "
+                     "archives=%s)"
+                     % (OUT, len(have), shape, archives_mode(have)))
     return gate.emit()
 
 
