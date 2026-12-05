@@ -1,6 +1,6 @@
 {
   "system_metadata": {
-    "generated_utc": "2026-12-04T17:28:17Z",
+    "generated_utc": "2026-12-05T07:45:40Z",
     "generated_by": "_generate_registry.py (live stdio tools/list per server)",
     "note": "Every entry here is read back from a registered FastMCP tool. Regenerate after editing any server file; do not hand-edit.",
     "sdk_import": "from mcp.server.mcpserver import MCPServer",
@@ -2916,9 +2916,14 @@
           "side_effects": "read_only_compute"
         },
         "rag_evaluate_retrieval": {
-          "description": "recall@k and MRR against a labelled query set -- the only tool that can tell\nyou the pipeline got worse.\n\nWithout it every change to chunking, prefixes or fusion weights is a guess\nthat feels like tuning. Reports NOT_CONFIGURED with the expected file shape\nrather than inventing a score, because a made-up number is worse than none.",
+          "description": "recall@k and MRR against a labelled query set -- the only tool that can tell\nyou the pipeline got worse.\n\nWithout it every change to chunking, prefixes or fusion weights is a guess\nthat feels like tuning. Reports NOT_CONFIGURED with the expected file shape\nrather than inventing a score, because a made-up number is worse than none.\n\n`dedupe` defaults to True so the measurement matches what callers actually get:\nevery search tool runs with overlap de-duplication on, and scoring a pipeline\nwith that switched off measures a configuration nobody uses. It is reported\nback in the payload for the same reason a test must state its inputs.\n\n`mean_distinct_sources` is reported beside recall because they answer different\nquestions. Recall asks whether the right document appeared; distinct sources\nasks how much of the budget was spent repeating one. A run can hold 0.9 recall\nwhile ten slots carry two documents, and that gap is invisible in recall alone.",
           "required_parameters": [],
           "parameters": {
+            "dedupe": {
+              "type": "boolean",
+              "description": "",
+              "default": true
+            },
             "queries_file": {
               "type": "string",
               "description": "",

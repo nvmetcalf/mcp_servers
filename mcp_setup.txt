@@ -476,10 +476,27 @@ FINGERPRINT_MISMATCH blocks rag_search_keyword too, even though keyword
 search never uses a vector -- the store declines to answer while it knows its
 own numbers are stale, which is the safe behaviour but looks like a bug.
 
+The retrieval defaults are measured, not guessed. rag_eval_queries.json holds 16
+labelled paraphrase queries, and rag_evaluate_retrieval scores them for recall@k,
+MRR and mean_distinct_sources. Without that file the tool reports NOT_CONFIGURED
+rather than inventing a score, which means a fresh clone has no way to tell
+whether a chunking or fusion change helped at all -- it is a small plain-text file
+and it belongs in version control, because an untracked eval set leaves the next
+machine without the only instrument that can detect a retrieval regression.
+
+What ships came out of that measurement: candidate_k 100, rrf_k 60,
+max_chunks_per_source 1. Lowering rrf_k to 20 was tried and REJECTED -- recall fell
+0.9375 to 0.875, because a flat fusion constant is what keeps a chunk that only one
+result list ranks highly from being buried. The cap of 1 suits a corpus of short
+notes and memories, where one chunk is the whole idea; it is wrong for long
+ingested documents, where chunk 0 and chunk 7 answer different queries, so
+re-measure before carrying it to a PDF-heavy corpus. README.md carries the sweep
+table with the numbers.
+
 
 7. VERIFY THE INSTALL
 
-Run the one gate; it runs the twenty-four checks below and prints a single summary:
+Run the one gate; it runs the twenty-six checks below and prints a single summary:
 
     python _verify_all.py
 
@@ -491,13 +508,38 @@ a gate having failed, and the last gate line tells you where it stopped. Before
 streaming, an interrupted run left either nothing or the previous run's report, and
 both read as a failure.
 
-The twenty-four checks it wraps:
+The twenty-six checks it wraps:
 
     python _check_rules.py       fails if clinerules.txt names a tool that is
                                  not registered
     python _check_setup_doc.py   fails if the mcpServers block in this file is
                                  invalid JSON, names a server that does not
                                  exist, or points at a script that is not there
+    python _check_gate_inventory.py
+                                 fails if the GATES table in _verify_all.py, the
+                                 list below, and the gate counts spelled out in
+                                 this file, README.md, clinerules.txt and every
+                                 skill file, ever disagree. It exists because the
+                                 suite grew twice while the prose did not, and a
+                                 corpus note then recorded the stale count as
+                                 current fact and told agents the verification
+                                 gates were missing and not to run them. The
+                                 skills were added to its scope after the last
+                                 correction: the prose was fixed to 26 and both
+                                 copies of verify-mcp-suite/SKILL.md still said
+                                 twenty-one, so a claim was being checked in three
+                                 of the four places that make it. Also fails on a
+                                 gate-shaped script in the root that nothing runs,
+                                 which is how _check_registration_order.py went
+                                 unread and eventually wrong for its whole life
+    python _check_registration_order.py
+                                 fails if master_tool_registry.json names a tool
+                                 its server module does not define, omits one the
+                                 module registers, or stores tools unsorted. It
+                                 parses source instead of shaking hands, so it
+                                 costs under a second and catches by hand what
+                                 _generate_registry.py would silently repair on
+                                 its next run
     python _check_bindings.py    fails if a server reads a name it never binds
                                  (a lost `try: import X except ImportError`
                                  guard, which crashes that tool every call)
@@ -632,7 +674,7 @@ The twenty-four checks it wraps:
                                  field means. Read it before the first real call:
                                  while nothing has been published, every item is
                                  free to change today and expensive afterwards.
-    python _smoke_run.py         exercises every registered tool and holds each to
+    NOT RUN IN THIS REPO -- _smoke_run.py. It exercises every registered tool and holds each to
                                  the return contract IT declares: a tool annotated
                                  -> dict must answer strict JSON (Python's bare
                                  NaN/Infinity are rejected), a tool annotated -> str
@@ -883,7 +925,7 @@ The twenty-four checks it wraps:
                                    live servers; run it after any server edit,
                                    then re-run _check_rules.py
 
-CURRENT STATE OF THE SUITE, STATED HONESTLY. All twenty-four gate scripts are present
+CURRENT STATE OF THE SUITE, STATED HONESTLY. All twenty-six gate scripts are present
 and run. Five of them -- _pin_test.py, _cap_test.py, _stream_test.py,
 _check_paper_math.py and _smoke_run.py -- were absent for most of this project's life
 and were written from the requirement each description states, not recovered, so what

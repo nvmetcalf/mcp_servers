@@ -1,0 +1,66 @@
+[
+  {
+    "query": "Does the remote base_url for a RAG endpoint need to include the /v1/embeddings path, or just the origin?",
+    "expect_source_ids": ["note:97e8efebe963ac8c"]
+  },
+  {
+    "query": "Can I point a rag-tools model role at a plain http llama-server on my own LAN?",
+    "expect_source_ids": ["note:97e8efebe963ac8c", "note:7a42c3e1473a7a47"]
+  },
+  {
+    "query": "I set verify_tls to false and the plain http LAN endpoint is still refused, so what is actually blocking it?",
+    "expect_source_ids": ["note:7a42c3e1473a7a47"]
+  },
+  {
+    "query": "Every rag-tools search started returning FINGERPRINT_MISMATCH right after I changed which model produces the embeddings. What happened to my index?",
+    "expect_source_ids": ["note:bf4eb4dbc5010139"]
+  },
+  {
+    "query": "Do I have to rebuild the vector index after changing the embedding endpoint, and how many times should I rebuild?",
+    "expect_source_ids": ["note:bf4eb4dbc5010139", "note:33870d9290418887"]
+  },
+  {
+    "query": "A rag-tools call answered ok true but the payload looked empty. Can I treat ok:true as proof the call produced usable content?",
+    "expect_source_ids": ["note:75aa981bf7678fac"]
+  },
+  {
+    "query": "Which field of the rag_build_context_block response actually holds the retrieved text?",
+    "expect_source_ids": ["note:75aa981bf7678fac"]
+  },
+  {
+    "query": "I superseded a note but it keeps coming back in default search results. Is the standing cached somewhere?",
+    "expect_source_ids": ["note:f0098245fd5a38b1", "note:cf8b1f17b1c51391"]
+  },
+  {
+    "query": "Does this repo's verification suite actually exist, and should I run it?",
+    "expect_source_ids": ["note:570f43ade82ae907"]
+  },
+  {
+    "query": "import rag_tools dies with an AttributeError mentioning sys.stdout.buffer. Why would an encoding line break the whole server?",
+    "expect_source_ids": ["note:845faef75250dd8e"]
+  },
+  {
+    "query": "What has to be checked before pushing this repository, given the remote is public?",
+    "expect_source_ids": ["note:a6fd3a51409ab9a0", "note:c0a0f44acc7b6cca"]
+  },
+  {
+    "query": "How do I keep subject data and PHI out of a shared corpus so the guard cannot be bypassed and cannot leak the value it matched?",
+    "expect_source_ids": ["note:278c13a3f28d6753"]
+  },
+  {
+    "query": "Is policy_guard.py actually enforcing anything, or is it just sitting there?",
+    "expect_source_ids": ["note:4e5599d51f898241", "note:251b85b28e4bd2c4"]
+  },
+  {
+    "query": "What is the generator role in the rag-tools config, and is it the same thing as the conversation model?",
+    "expect_source_ids": ["note:7d21536f1ceb19f9"]
+  },
+  {
+    "query": "How do I stop documentation from silently lying after a feature change in this repo?",
+    "expect_source_ids": ["note:b6356f61e5d6227f", "note:596c0f015ae26148"]
+  },
+  {
+    "query": "I added a per-server timeout to cline_mcp_settings.json, regenerated it and reloaded, and rag-tools calls still die at sixty seconds. Where is the timeout actually read?",
+    "expect_source_ids": ["note:8ba6d7f18f77119b"]
+  }
+]

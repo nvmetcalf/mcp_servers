@@ -6,10 +6,10 @@
 Writes _scratch/_verify_report.txt, streaming one line per gate as it finishes, and
 ends with an explicit trailer:
 
-    [RUN STARTED] pid=... gates=21
+    [RUN STARTED] pid=... gates=26
     [PASS] rules name only real tools  (_check_rules.py)
     ...
-    [RUN COMPLETE] pid=... gates=21 passed=21 failed=0 missing=0 verdict=PASS
+    [RUN COMPLETE] pid=... gates=26 passed=26 failed=0 missing=0 verdict=PASS
 
 THE TRAILER IS THE CONTRACT. A report with no `[RUN COMPLETE]` line was INTERRUPTED --
 by a killed shell, a machine reboot, or the next foreground command this tool starts,
@@ -51,6 +51,10 @@ GATES = [
     ("rules name only real tools", "_check_rules.py", [], ROOT, 120),
     ("skills name only real tools", "_check_skills.py", [], ROOT, 120),
     ("setup doc matches real servers", "_check_setup_doc.py", [], ROOT, 120),
+    ("the gate table, the doc list and the prose counts agree",
+     "_check_gate_inventory.py", [], ROOT, 120),
+    ("the registry matches what each server defines, and is sorted",
+     "_check_registration_order.py", [], ROOT, 120),
     ("no unbound names in servers", "_check_bindings.py", [], ROOT, 180),
     ("no dead imports, swallowed exceptions or redefined names",
      "_check_hygiene.py", [], ROOT, 180),
@@ -74,10 +78,6 @@ GATES = [
      "_check_rag_rules.py", [], ROOT, 300),
     ("no unsanctioned dangerous primitive",
      "_check_dangerous_primitives.py", [], ROOT, 180),
-    # "_check_gate_inventory.py" is intentionally absent from this repo. It
-    # compares the gate list in mcp_setup.txt against this table AND resolves
-    # mcp_project_test/, which is not part of the server surface. Without it,
-    # keep this table and the doc's list in step by hand.
     ("no tool is a stub or truncates without saying so",
      "_check_no_silent_stubs.py", [], ROOT, 300),
     ("the VRAM device policy chooses GPU or CPU on measured free memory",
@@ -96,6 +96,14 @@ GATES = [
     ("settings file matches the setup doc", "_generate_settings.py", ["--check"],
      ROOT, 300),
 ]
+
+# Gate-shaped scripts that live in the root and are deliberately NOT run here,
+# each with the reason. _check_gate_inventory.py enforces this: a gate-shaped
+# file that is neither in GATES nor in this table is a failure, because an
+# unregistered gate is coverage that exists on disk and nowhere else, and it
+# rots exactly the way _check_registration_order.py did -- written, self-tested,
+# never run, and eventually wrong about the thing it was checking.
+STANDALONE = []
 
 
 def emit(stream, text):

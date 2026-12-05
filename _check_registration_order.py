@@ -33,8 +33,25 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 REGISTRY = os.path.join(HERE, "master_tool_registry.json")
 
-# The project's own enumeration spelling, from reg_check.py:23.
-DECORATED = re.compile(r"@mcp\.tool\(\)\s*\ndef\s+([A-Za-z_0-9]+)")
+# A tool may carry decorators between @mcp.tool() and its def. The archives
+# server stacks @archive_gate.guard('xnat') in that position, and the original
+# pattern here was r"@mcp\.tool\(\)\s*\ndef\s+(\w+)", which required the def to
+# follow immediately. All twelve XNAT and LONI tools therefore read as absent
+# from a source file that defines them, and the gate reported a correct registry
+# as wrong. That false failure is almost certainly why this gate was left off the
+# suite rather than fixed -- and the self-test below never caught it, because it
+# tested check_server's comparison logic and never once tested this extractor.
+# A detector that over-matches is as untrustworthy as one that matches nothing.
+DECORATED = re.compile(
+    r"@mcp\.tool\(\)"
+    r"(?:\s*@[\w.]+(?:\([^()\n]*\))?)*"   # any number of stacked decorators
+    r"\s*\ndef\s+([A-Za-z_0-9]+)")
+
+
+def source_names(path):
+    """The tool names a module registers, in definition order."""
+    with io.open(path, encoding="utf-8", errors="replace") as handle:
+        return DECORATED.findall(handle.read())
 
 
 def registry_names(meta):
@@ -43,12 +60,6 @@ def registry_names(meta):
     if isinstance(tools, dict):
         return list(tools)
     return list(tools)
-
-
-def source_names(path):
-    """The tool names a module registers, in definition order."""
-    with io.open(path, encoding="utf-8", errors="replace") as handle:
-        return DECORATED.findall(handle.read())
 
 
 def check_server(reg_names, src_names, entry_exists):
@@ -91,8 +102,52 @@ def run(registry_path, root):
     return found, len(servers)
 
 
+def self_test_extractor():
+    """Prove the extractor sees a stacked decorator, not just a bare one.
+
+    This is the half of the gate the original self-test never covered. It fed
+    check_server hand-written name lists, so the regex that actually reads the
+    source files could be -- and was -- wrong about every guarded tool in the
+    archives server, while the self-test printed "passed". Testing the
+    comparator without the scanner tests the part that was never broken.
+    """
+    source = (
+        "@mcp.tool()\n"
+        "def bare_tool(x):\n"
+        "    pass\n"
+        "\n"
+        "@mcp.tool()\n"
+        "@archive_gate.guard('xnat')\n"
+        "def guarded_tool(y):\n"
+        "    pass\n"
+        "\n"
+        "@mcp.tool()\n"
+        "@a.deco\n"
+        "@b.deco(1, 'two')\n"
+        "def doubly_decorated(z):\n"
+        "    pass\n"
+        "\n"
+        "class NotATool:\n"
+        "    def method(self):\n"
+        "        pass\n"
+    )
+    got = DECORATED.findall(source)
+    want = ["bare_tool", "guarded_tool", "doubly_decorated"]
+    if got != want:
+        print("SELF-TEST FAILED: extractor read %r, expected %r" % (got, want))
+        return 1
+    if "guarded_tool" not in DECORATED.findall(source):
+        # Unreachable given the check above, kept because it names the exact
+        # regression this gate shipped with.
+        print("SELF-TEST FAILED: a guarded tool was invisible to the extractor")
+        return 1
+    return 0
+
+
 def self_test():
     """A gate that cannot catch a planted fault is decoration, not a gate."""
+    if self_test_extractor():
+        return 1
     good = ["alpha", "beta", "gamma"]
     checks = [
         ("clean registry passes", check_server(good, list(good), True), False),

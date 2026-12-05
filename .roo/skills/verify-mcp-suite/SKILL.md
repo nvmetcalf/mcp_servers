@@ -1,11 +1,11 @@
 ---
 name: verify-mcp-suite
-description: Run the 21-gate verification suite for these MCP servers and interpret the result. Use when asked to verify, re-run, or diagnose the test suite, when a run seems to stop early, or when a gate fails. Covers detached execution, distinguishing an interrupted run from a failed one, and telling a missing gate script apart from a passing one.
+description: Run the 26-gate verification suite for these MCP servers and interpret the result. Use when asked to verify, re-run, or diagnose the test suite, when a run seems to stop early, or when a gate fails. Covers detached execution, distinguishing an interrupted run from a failed one, and telling a missing gate script apart from a passing one.
 ---
 
 # Running the Verification Suite
 
-`python _verify_all.py` runs twenty-one gates over eighteen servers. A full run takes
+`python _verify_all.py` runs twenty-six gates over eighteen servers. A full run takes
 roughly ten minutes. `python _verify_all.py --only hygiene` runs the subset whose
 label or script matches that word, which is the fast loop when you are iterating on
 one gate.
@@ -31,9 +31,9 @@ Then wait with one long `Start-Sleep` and read `_scratch/_verify_report.txt`.
 ## Read the trailer, it is the whole verdict
 
 ```
-[RUN STARTED] pid=... gates=21
+[RUN STARTED] pid=... gates=26
 [PASS] ... one line per gate
-[RUN COMPLETE] pid=... gates=21 passed=13 failed=0 missing=8 verdict=FAIL
+[RUN COMPLETE] pid=... gates=26 passed=18 failed=0 missing=8 verdict=FAIL
 ```
 
 Decision rule:
@@ -60,7 +60,44 @@ first when iterating — `_check_rules.py`, `_check_setup_doc.py`,
 
 `_check_gate_inventory.py` is the one to run after editing either the runner's
 `GATES` table or the gate list in `mcp_setup.txt`: it fails when the documented
-suite and the executed suite stop being the same list, in either direction.
+suite and the executed suite stop being the same list, in either direction. It
+also compares every gate count in the prose docs **and in every skill file**. The
+skills were the last place the drift survived: the suite moved to 26, the three
+prose documents were corrected, and both copies of this very file went on saying
+twenty-one. Widening the gate to cover skills is what caught it.
+
+## Is the running server even running this code?
+
+When a gate fails right after you edited a server, the edit may simply not be
+live. The MCP client keeps the server process it spawned, and that process holds
+the module it imported at start-up. Do not guess, and do not re-edit the source
+hoping for a different result. Compare the process start time with the module's
+last write time: the process imported the file after the write, or it did not,
+and that is the entire answer.
+
+```powershell
+Get-CimInstance Win32_Process | ?{$_.Name -match '^pythonw?\.exe$'} |
+  %{ '{0}|ppid={1}|{2:o}|{3}' -f $_.ProcessId, $_.ParentProcessId,
+     $_.CreationDate, $_.CommandLine } |
+  Out-File -Encoding utf8 _scratch\proc_all.txt
+```
+
+Read the file back and compare each `CreationDate` against
+`(Get-Item rag_tools.py).LastWriteTime`. Two traps in the filter itself:
+
+- Matching `CommandLine` on the project path **misses a scratch script launched
+  with a relative path** — `python _scratch\x.py` does not contain the root — so
+  a stale process still holding the SQLite index open slips straight through.
+  Enumerate all Python and subtract the known servers instead.
+- Each server appears as a launcher/interpreter **pair** sharing one command
+  line, so 17 servers is 34 processes. That is the normal shape, not a leak.
+
+Do not infer a code version from a field that failed to appear. The claim that a
+client was stale rested here on one search response lacking
+`suppressed_by_source_cap` — but that note is emitted only when the cap actually
+suppresses something, and that query's hits were already one per source. A
+missing log line is evidence a branch did not run, not evidence the code is
+absent. Start time against mtime is a direct test; that inference was not.
 
 ## PowerShell output traps
 
