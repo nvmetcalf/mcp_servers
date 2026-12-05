@@ -1,11 +1,11 @@
 {
   "system_metadata": {
-    "generated_utc": "2026-12-05T07:45:40Z",
+    "generated_utc": "2026-12-05T22:44:59Z",
     "generated_by": "_generate_registry.py (live stdio tools/list per server)",
     "note": "Every entry here is read back from a registered FastMCP tool. Regenerate after editing any server file; do not hand-edit.",
     "sdk_import": "from mcp.server.mcpserver import MCPServer",
     "total_servers": 18,
-    "total_tools": 135
+    "total_tools": 141
   },
   "servers": {
     "research-tools": {
@@ -2703,7 +2703,7 @@
       "entry_point": "rag_tools.py",
       "module": "rag_tools",
       "server_title": "rag-tools",
-      "tool_count": 41,
+      "tool_count": 47,
       "tools": {
         "rag_answer": {
           "description": "Retrieve, then generate -- but only against an endpoint that can generate.\n\nThe embedding model is encoder-only: with --embeddings the chat endpoint says\nthe context does not support logits, and without it the same error appears for\nplain text, because the weights cannot produce tokens. There is no flag on an\nembedding server that yields answers.\n\nSilently answering from the embedder, or falling back to the conversation\nmodel, would produce fluent confident prose attributed to retrieved sources. So\nlocally this still stops and points at rag_build_context_block: starting a\nsecond chat process mid-call is a surprise a config file cannot express.\n\nA REMOTE generator is a different case -- the operator pointed that role at a\nserver that already exists -- so that path is wired. See\nanswer_via_remote_generator for the two things it enforces rather than assumes.",
@@ -2999,12 +2999,219 @@
           },
           "side_effects": "filesystem_write"
         },
+        "rag_guardrail_add": {
+          "description": "Make a guardrail live on THIS machine now, by appending it to the locally signed ledger. This is the only call that starts enforcing a rule, and it affects only this machine. A rule is replaced only by a HIGHER version, so a replayed add cannot silently downgrade policy.",
+          "required_parameters": [
+            "rule_id",
+            "statement",
+            "title"
+          ],
+          "parameters": {
+            "author": {
+              "type": "string",
+              "description": "",
+              "default": ""
+            },
+            "effect": {
+              "type": "string",
+              "description": "",
+              "default": "deny"
+            },
+            "how_to_proceed": {
+              "type": "string",
+              "description": "",
+              "default": ""
+            },
+            "match_json": {
+              "type": "string",
+              "description": "",
+              "default": ""
+            },
+            "prior_json": {
+              "type": "string",
+              "description": "",
+              "default": ""
+            },
+            "rationale_source": {
+              "type": "string",
+              "description": "",
+              "default": ""
+            },
+            "rule_id": {
+              "type": "string",
+              "description": "",
+              "default": null
+            },
+            "severity": {
+              "type": "string",
+              "description": "",
+              "default": "block"
+            },
+            "statement": {
+              "type": "string",
+              "description": "",
+              "default": null
+            },
+            "title": {
+              "type": "string",
+              "description": "",
+              "default": null
+            },
+            "unless_json": {
+              "type": "string",
+              "description": "",
+              "default": ""
+            },
+            "version": {
+              "type": "string",
+              "description": "",
+              "default": 1
+            }
+          },
+          "side_effects": "write"
+        },
+        "rag_guardrail_audit": {
+          "description": "Show recent guard decisions -- allow, deny and error alike -- plus recent policy changes. Read-only. `outcome` optionally filters to one of those three words.",
+          "required_parameters": [],
+          "parameters": {
+            "limit": {
+              "type": "string",
+              "description": "",
+              "default": 25
+            },
+            "outcome": {
+              "type": "string",
+              "description": "",
+              "default": ""
+            }
+          },
+          "side_effects": "read"
+        },
+        "rag_guardrail_import": {
+          "description": "Import pending proposals from the shared folder into THIS machine's ledger. Opt-in by design and never automatic: accepting someone else's rule is a decision made here, with this machine's key, by whoever runs this. Rejected proposals stay in place with the reason reported.",
+          "required_parameters": [],
+          "parameters": {
+            "limit": {
+              "type": "string",
+              "description": "",
+              "default": 50
+            }
+          },
+          "side_effects": "write"
+        },
         "rag_guardrail_notes": {
           "description": "Per rule: what makes it hold right now, and how it can still be bypassed.\n\nWhere `rag_workspace_rules` is the catalogue a human reads, this is the\nmachine-readable form an agent should weigh before acting: one entry per rule\nwith `kind`, `status`, `holds_because`, `escape_hatch`, and `broken_now`.\n\nThe distinction that matters is between `verified_now` and\n`mitigation_verified`. The first means a refusal was just demonstrated. The\nsecond means a DETECTOR works -- a scanner flagged injection text, a containment\ncheck rejected a path -- while nothing forces anything to call it or to obey it.\nDo not report the second as a control.\n\n`status: BROKEN` means the rule claims enforcement and its probe failed just\nnow. Treat that as an incident: the guarantee is gone while it says so.",
           "required_parameters": [],
           "parameters": {
             "verify": {
               "type": "boolean",
+              "description": "",
+              "default": true
+            }
+          },
+          "side_effects": "read"
+        },
+        "rag_guardrail_propose": {
+          "description": "Propose a guardrail into the shared proposals folder. It enforces NOTHING when this returns: a proposal is an inert file, and a human on each machine that wants it must import it. `match_json` is a JSON object such as {\"servers\":[\"rag-tools\"],\"tools\":[\"rag_clear_store\"],\"args\":[{\"arg\":\"confirm\",\"predicate\":\"arg_not_equals\",\"value\":\"ERASE\"}]}. The only predicates are always, arg_present, arg_absent, arg_equals, arg_not_equals, arg_glob, arg_in and arg_path_outside_scratch -- there is no expression form here, on purpose.",
+          "required_parameters": [
+            "rule_id",
+            "statement",
+            "title"
+          ],
+          "parameters": {
+            "author": {
+              "type": "string",
+              "description": "",
+              "default": ""
+            },
+            "effect": {
+              "type": "string",
+              "description": "",
+              "default": "deny"
+            },
+            "how_to_proceed": {
+              "type": "string",
+              "description": "",
+              "default": ""
+            },
+            "match_json": {
+              "type": "string",
+              "description": "",
+              "default": ""
+            },
+            "note": {
+              "type": "string",
+              "description": "",
+              "default": ""
+            },
+            "prior_json": {
+              "type": "string",
+              "description": "",
+              "default": ""
+            },
+            "rationale_source": {
+              "type": "string",
+              "description": "",
+              "default": ""
+            },
+            "rule_id": {
+              "type": "string",
+              "description": "",
+              "default": null
+            },
+            "severity": {
+              "type": "string",
+              "description": "",
+              "default": "block"
+            },
+            "statement": {
+              "type": "string",
+              "description": "",
+              "default": null
+            },
+            "title": {
+              "type": "string",
+              "description": "",
+              "default": null
+            },
+            "unless_json": {
+              "type": "string",
+              "description": "",
+              "default": ""
+            },
+            "version": {
+              "type": "string",
+              "description": "",
+              "default": 1
+            }
+          },
+          "side_effects": "write"
+        },
+        "rag_guardrail_revoke": {
+          "description": "Retire a guardrail on THIS machine by appending a revoke record. The ledger still shows the rule existed and that it was retired: records are never edited or deleted, because a missing line reads as tampering and would deny every guarded call.",
+          "required_parameters": [
+            "rule_id"
+          ],
+          "parameters": {
+            "reason": {
+              "type": "string",
+              "description": "",
+              "default": ""
+            },
+            "rule_id": {
+              "type": "string",
+              "description": "",
+              "default": null
+            }
+          },
+          "side_effects": "write"
+        },
+        "rag_guardrail_status": {
+          "description": "Show which guardrails are in force, whether the signed ledger chain verifies, how many proposals are pending, and which servers are guarded. Read-only: it changes nothing.",
+          "required_parameters": [],
+          "parameters": {
+            "include_rules": {
+              "type": "string",
               "description": "",
               "default": true
             }

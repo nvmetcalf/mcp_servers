@@ -496,7 +496,7 @@ table with the numbers.
 
 7. VERIFY THE INSTALL
 
-Run the one gate; it runs the twenty-six checks below and prints a single summary:
+Run the one gate; it runs the twenty-seven checks below and prints a single summary:
 
     python _verify_all.py
 
@@ -508,7 +508,7 @@ a gate having failed, and the last gate line tells you where it stopped. Before
 streaming, an interrupted run left either nothing or the previous run's report, and
 both read as a failure.
 
-The twenty-six checks it wraps:
+The twenty-seven checks it wraps:
 
     python _check_rules.py       fails if clinerules.txt names a tool that is
                                  not registered
@@ -750,10 +750,13 @@ The twenty-six checks it wraps:
 
     python _check_phi_wiring.py      proves the PHI guard is wired into every path
                                    that can reach the shared corpus, rather than
-                                   merely existing in the tree. policy_guard.py is
-                                   the precedent that forced this: implemented,
-                                   tested, imported by nothing, so it protected
-                                   nothing and every call still returned success.
+                                   merely existing in the tree. policy_guard.py
+                                   was the precedent that forced this: it was
+                                   implemented, tested and imported by nothing
+                                   for months, so it protected nothing while
+                                   every call still returned success. It is
+                                   wired now, and _check_policy_wiring.py is
+                                   what keeps it wired.
                                    It asserts rag_tools binds phi_guard and that
                                    append_entry, publish_memory AND the outbox
                                    drain each call it; that a refusal writes
@@ -769,6 +772,34 @@ The twenty-six checks it wraps:
                                    quietly become a queue blocker. Relaxation is
                                    asserted to be configuration-only: no
                                    append_entry parameter may turn a rule off.
+
+    python _check_policy_wiring.py  proves the generic guardrail layer is
+                                   installed on all eighteen servers rather than
+                                   merely present in the tree -- the exact fault
+                                   this doc has been correcting. Source half,
+                                   importing nothing: every module calls
+                                   policy_guard.install(mcp, name) with the same
+                                   name its own MCPServer was built with, and the
+                                   call sits after the last @mcp.tool(), because
+                                   the input schema is computed at registration,
+                                   so installing against an empty table wraps
+                                   nothing while coverage still reads installed.
+                                   Runtime half, in a child importing all
+                                   eighteen against a throwaway ledger: coverage
+                                   names nothing unguarded and every dispatch is
+                                   wrapped; a call a shipped rule refuses is
+                                   refused THROUGH the protocol path and its text
+                                   names the guardrail id, which is the only thing
+                                   that separates the guard's refusal from
+                                   rag_clear_store's own confirm check; the
+                                   prerequisite rule opens once its prerequisite
+                                   has actually run, so the layer is not simply
+                                   denying everything; a tool registered after
+                                   install() is wrapped before its body executes;
+                                   and a corrupted policy ledger denies a call
+                                   allowed seconds earlier, which is the only way
+                                   to show fail-closed is real rather than
+                                   documented.
 
     python _check_archives_disabled.py
                                    proves the twelve XNAT/LONI tools refuse to run
@@ -925,7 +956,7 @@ The twenty-six checks it wraps:
                                    live servers; run it after any server edit,
                                    then re-run _check_rules.py
 
-CURRENT STATE OF THE SUITE, STATED HONESTLY. All twenty-six gate scripts are present
+CURRENT STATE OF THE SUITE, STATED HONESTLY. All twenty-seven gate scripts are present
 and run. Five of them -- _pin_test.py, _cap_test.py, _stream_test.py,
 _check_paper_math.py and _smoke_run.py -- were absent for most of this project's life
 and were written from the requirement each description states, not recovered, so what

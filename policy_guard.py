@@ -22,12 +22,18 @@ THE TWO PLACES IT HOOKS, AND WHY BOTH
 -------------------------------------
 `install(mcp, server_name)` does two separate jobs at two separate layers:
 
-  * the registered FUNCTION is wrapped, so the rule check runs however the tool
-    is reached -- over the MCP protocol, or by a script that imports the module
-    and calls the function directly. Wrapping was measured, not assumed
+  * the registered FUNCTION is wrapped -- in the SDK's tool table, which is what
+    the protocol path dispatches through. Wrapping was measured, not assumed
     (_scratch/wrap_probe.py): the generated JSON schema, the description, the
     async flag and the signature are byte-identical wrapped vs unwrapped, so the
     client cannot tell a guarded tool from an unguarded one.
+    What the wrapper does NOT cover: a script that imports one of these modules
+    and calls the function by name. The wrap replaces the table entry, not the
+    module global, so the module attribute is still the original unwrapped
+    function and a direct in-process call skips the rule check. Measured, and
+    re-measured on every suite run, by _check_policy_wiring.py. Anything that has
+    to be guarded must be reached through the server; the shell has always been
+    outside, and so has an import.
   * `MCPServer.call_tool` is wrapped as a COVERAGE ASSERTION. It does not
     re-evaluate rules; it checks that the tool about to run carries the guard.
     A tool registered before `install()`, or via a path this module does not

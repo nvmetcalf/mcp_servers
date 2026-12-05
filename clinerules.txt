@@ -118,7 +118,7 @@ server name tell you what kind of answer to expect:
 - Use `editor` for diffs, insertions, and new files instead of echoing content
   through a shell.
 - After changing code, verify it by running it with `run_commands`. The single
-  entry point for these servers is `python _verify_all.py`, which runs twenty-six
+  entry point for these servers is `python _verify_all.py`, which runs twenty-seven
   gates over eighteen servers. `_check_gate_inventory.py` keeps the GATES table,
   the documented gate list, and every gate count spelled out in the prose in
   step, so a stale count fails a gate instead of drifting into a corpus note that

@@ -30,8 +30,20 @@ import os
 import re
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _gate_lib as gl  # noqa: E402  (the shared guard-lever reader, not a helper)
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 REGISTRY = os.path.join(HERE, "master_tool_registry.json")
+
+# policy_guard registers its own guardrail levers with mcp.add_tool inside
+# install(), not with an @mcp.tool() decorator in the server module, so the
+# extractor below cannot see them and would report six real, live tools as
+# invented. The names come from _gate_lib, which reads them out of that module's
+# META_TOOLS: a hardcoded allowlist here would be a second source of truth that
+# goes stale the day a lever is added, and it fails in the direction that hides
+# the drift. _check_no_silent_stubs.py uses the same reader, so the two gates
+# cannot disagree about which tools the guard owns.
 
 # A tool may carry decorators between @mcp.tool() and its def. The archives
 # server stacks @archive_gate.guard('xnat') in that position, and the original
@@ -62,8 +74,14 @@ def registry_names(meta):
     return list(tools)
 
 
-def check_server(reg_names, src_names, entry_exists):
-    """Problems for one server. Empty list means the pair agrees."""
+def check_server(reg_names, src_names, entry_exists, guard_names=()):
+    """Problems for one server. Empty list means the pair agrees.
+
+    `guard_names` are the tools the guardrail layer registers on this server at
+    install() time. They are real tools that answer a live tools/list; they are
+    simply not declared with @mcp.tool() in this module, so the source scan
+    cannot see them.
+    """
     problems = []
     if not entry_exists:
         problems.append("entry point is not a file")
@@ -75,7 +93,7 @@ def check_server(reg_names, src_names, entry_exists):
     if missing:
         problems.append("defined in source, absent from registry: %s"
                         % ", ".join(missing))
-    extra = sorted(set(reg_names) - set(src_names))
+    extra = sorted(set(reg_names) - set(src_names) - set(guard_names))
     if extra:
         problems.append("in registry, not defined in source: %s"
                         % ", ".join(extra))
@@ -90,15 +108,31 @@ def run(registry_path, root):
     with io.open(registry_path, encoding="utf-8-sig") as handle:
         reg = json.load(handle)
     servers = reg.get("servers") or reg
+    guard_names = gl.guard_tool_names()
     found = {}
+    holders = []
     for name in sorted(servers):
         meta = servers[name]
         entry = meta.get("entry_point") or ""
         path = entry if os.path.isabs(entry) else os.path.join(root, entry)
-        found[name] = check_server(registry_names(meta),
+        names = registry_names(meta)
+        found[name] = check_server(names,
                                    source_names(path) if os.path.isfile(path)
                                    else [],
-                                   os.path.isfile(path))
+                                   os.path.isfile(path),
+                                   guard_names)
+        if guard_names and set(guard_names) <= set(names):
+            holders.append(name)
+    if guard_names and len(holders) != 1:
+        # install() registers the levers once, on one server, because they all
+        # act on a single shared ledger and 6 x 18 copies would spend 108 slots
+        # of every client's context for nothing. A registry that shows them
+        # nowhere means the guard stopped publishing them; one that shows them
+        # everywhere means someone widened install(). Both are worth a failure.
+        found.setdefault("<guardrail levers>", []).append(
+            "the guardrail levers %s appear on %d servers (%s); they belong on "
+            "exactly one" % (",".join(guard_names), len(holders),
+                             ", ".join(holders) or "none"))
     return found, len(servers)
 
 
@@ -144,9 +178,58 @@ def self_test_extractor():
     return 0
 
 
+def self_test_guard_extractor():
+    """The META_TOOLS reader must be tested, not trusted.
+
+    This file shipped for a long while with a self-test that fed check_server
+    hand-written name lists and never once exercised the regex reading the real
+    sources, so the extractor was wrong about twelve tools and still printed
+    "passed". Same trap, new code: an allowlist built by an untested reader is
+    worse than no allowlist, because it silently forgives whatever it failed to
+    read.
+    """
+    source = (
+        "def rag_guardrail_status():\n"
+        "    return ''\n"
+        "\n"
+        "META_TOOLS = (\n"
+        "    (rag_guardrail_status, \"rag_guardrail_status\"),\n"
+        "    (rag_guardrail_audit, \"rag_guardrail_audit\"),\n"
+        ")\n"
+        "\n"
+        "OTHER = ((\"not\", \"a_tool_tuple\"),)\n"
+    )
+    path = os.path.join(HERE, gl.GUARD_MODULE)
+    if not os.path.isfile(path):
+        print("SELF-TEST FAILED: %s is missing, so the guard allowlist is "
+              "silently empty" % gl.GUARD_MODULE)
+        return 1
+    if gl.guard_names_from_source(source) != ["rag_guardrail_status",
+                                              "rag_guardrail_audit"]:
+        print("SELF-TEST FAILED: the META_TOOLS reader missed a synthetic lever")
+        return 1
+    names = gl.guard_tool_names()
+    if not names:
+        print("SELF-TEST FAILED: guard_tool_names read nothing from the real "
+              "%s -- the registry's six live levers would be reported as "
+              "invented" % gl.GUARD_MODULE)
+        return 1
+    if len(set(names)) != len(names):
+        print("SELF-TEST FAILED: guard_tool_names duplicated %r" % names)
+        return 1
+    # A synthetic source with the wrong shape must yield nothing rather than
+    # guess, because guessing here means forgiving a real mismatch.
+    if gl.guard_names_from_source("X = (1, 2)\n") != []:
+        print("SELF-TEST FAILED: an unrelated constant produced tool names")
+        return 1
+    return 0
+
+
 def self_test():
     """A gate that cannot catch a planted fault is decoration, not a gate."""
     if self_test_extractor():
+        return 1
+    if self_test_guard_extractor():
         return 1
     good = ["alpha", "beta", "gamma"]
     checks = [
@@ -162,6 +245,12 @@ def self_test():
          check_server(good, ["alpha", "alpha", "beta", "gamma"], True), True),
         ("missing entry point is caught",
          check_server(good, [], False), True),
+        ("a guardrail lever is forgiven",
+         check_server(good + ["rag_guardrail_status"], good, True,
+                      ["rag_guardrail_status"]), False),
+        ("an invented tool is still caught beside a lever",
+         check_server(good + ["rag_guardrail_status", "made_up_tool"], good,
+                      True, ["rag_guardrail_status"]), True),
     ]
     for label, problems, want_problem in checks:
         if bool(problems) != want_problem:
@@ -169,7 +258,8 @@ def self_test():
             return 1
     print("        detector self-test passed: caught a removed tool, an "
           "invented tool, an unsorted list, a duplicate registration and a "
-          "missing entry point; spared the correct registry")
+          "missing entry point; spared the correct registry and the guard's "
+          "own levers")
     return 0
 
 

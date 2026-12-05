@@ -14,6 +14,7 @@ Two properties are deliberate:
     naming the path, not an empty collection that trivially satisfies the check.
 """
 
+import ast
 import difflib
 import io
 import json
@@ -93,6 +94,52 @@ def server_sources():
         if os.path.isfile(path):
             out.append((name, path))
     return out
+
+
+# The guardrail layer registers its own levers with mcp.add_tool inside
+# install(), so they are advertised by one server and defined in another module.
+# Two gates need that fact: _check_registration_order.py must not read them as
+# invented tools, and _check_no_silent_stubs.py must still resolve each one to a
+# body rather than wave it through. One reader is shared on purpose, for the same
+# reason near_miss is -- two implementations of "which tools does the guard
+# register" drift apart, and then one gate forgives what the other reports.
+GUARD_MODULE = "policy_guard.py"
+
+
+def guard_names_from_source(source):
+    """The META_TOOLS labels in a policy_guard source. Parsed, never imported.
+
+    Returns [] for an unrecognised shape rather than guessing, so a reader that
+    cannot parse reports the tools as unexplained instead of quietly allowing
+    whatever the registry happens to claim.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+    names = []
+    for node in tree.body:
+        if not isinstance(node, ast.Assign):
+            continue
+        if not any(isinstance(t, ast.Name) and t.id == "META_TOOLS"
+                   for t in node.targets):
+            continue
+        for element in getattr(node.value, "elts", []):
+            if isinstance(element, ast.Tuple) and len(element.elts) >= 2:
+                label = element.elts[-1]
+                if isinstance(label, ast.Constant) and isinstance(label.value,
+                                                                  str):
+                    names.append(label.value)
+    return names
+
+
+def guard_tool_names():
+    """The tool names policy_guard registers itself, read from its source."""
+    path = _workspace.join(GUARD_MODULE)
+    if not os.path.isfile(path):
+        return []
+    with io.open(path, encoding="utf-8-sig", errors="replace") as handle:
+        return guard_names_from_source(handle.read())
 
 
 def python_files(root: str = None, skip_project_test: bool = False):

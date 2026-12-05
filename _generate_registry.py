@@ -58,6 +58,33 @@ TYPE_WORDS = ("string", "integer", "number", "boolean", "array", "object")
 # read | write | network | subprocess | filesystem | none -- and do not invent one.
 NEW_SIDE_EFFECTS = {
     "probe_mcp_server_handshakes": "subprocess",
+    # The two read-only guardrail levers. Both read the policy ledger and the
+    # in-process coverage table and write nothing -- which is the point: they are
+    # the pair exempted from the wrap pass so a ledger that failed its own chain
+    # check can still report its diagnosis. On a first boot, loading any policy
+    # self-seeds the shipped defaults, so the very first call on a fresh machine
+    # creates the directory and appends those records; that is a property of
+    # loading policy, not of these two tools, and every other guarded call does
+    # it too. Same call the earlier read-only levers (rag_workspace_rules,
+    # rag_guardrail_notes) got.
+    "rag_guardrail_status": "read",
+    "rag_guardrail_audit": "read",
+    # Writes one inert proposal file. It enforces nothing anywhere until someone
+    # at this machine accepts it, but it is a file write into the proposals
+    # directory, and a reader deciding what a call may touch should not have to
+    # know that the file is inert to know it is written.
+    "rag_guardrail_propose": "write",
+    # Appends a signed rule_add record to this machine's hash-chained ledger.
+    # From the next cache reload the rule refuses calls on all eighteen servers,
+    # so this is the most consequential write in the registry and the only one
+    # that changes what other tools are allowed to do.
+    "rag_guardrail_add": "write",
+    # Appends a rule_revoke record. Removal is a record rather than an erase, so
+    # the ledger keeps growing and the revoked rule stays auditable.
+    "rag_guardrail_revoke": "write",
+    # Appends one rule_add per accepted proposal. Reads the proposals directory,
+    # writes the ledger; never reads a proposal into force on its own.
+    "rag_guardrail_import": "write",
     # Bulk UPDATE against this machine's SQLite index. It reads the shared log but
     # writes only the local store, and dry_run defaults to True so the write is
     # opt-in rather than the default path.

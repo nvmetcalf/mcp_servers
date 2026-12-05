@@ -1,11 +1,11 @@
 ---
 name: verify-mcp-suite
-description: Run the 26-gate verification suite for these MCP servers and interpret the result. Use when asked to verify, re-run, or diagnose the test suite, when a run seems to stop early, or when a gate fails. Covers detached execution, distinguishing an interrupted run from a failed one, and telling a missing gate script apart from a passing one.
+description: Run the 27-gate verification suite for these MCP servers and interpret the result. Use when asked to verify, re-run, or diagnose the test suite, when a run seems to stop early, or when a gate fails. Covers detached execution, distinguishing an interrupted run from a failed one, and telling a missing gate script apart from a passing one.
 ---
 
 # Running the Verification Suite
 
-`python _verify_all.py` runs twenty-six gates over eighteen servers. A full run takes
+`python _verify_all.py` runs twenty-seven gates over eighteen servers. A full run takes
 roughly ten minutes. `python _verify_all.py --only hygiene` runs the subset whose
 label or script matches that word, which is the fast loop when you are iterating on
 one gate.
@@ -31,9 +31,9 @@ Then wait with one long `Start-Sleep` and read `_scratch/_verify_report.txt`.
 ## Read the trailer, it is the whole verdict
 
 ```
-[RUN STARTED] pid=... gates=26
+[RUN STARTED] pid=... gates=27
 [PASS] ... one line per gate
-[RUN COMPLETE] pid=... gates=26 passed=18 failed=0 missing=8 verdict=FAIL
+[RUN COMPLETE] pid=... gates=27 passed=18 failed=0 missing=9 verdict=FAIL
 ```
 
 Decision rule:

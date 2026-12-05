@@ -47,6 +47,11 @@ import math
 import random
 import struct
 
+# The guardrail layer. Imported, not merely present in the tree: a guard module
+# that nothing loads enforces nothing, which is the fault _check_policy_wiring.py
+# exists to make impossible. Installed below, once the tools exist.
+import policy_guard  # noqa: E402
+
 from mcp.server.mcpserver import MCPServer
 
 mcp = MCPServer("game-physics")
@@ -1932,5 +1937,13 @@ def audit_float_accumulation_drift(
     })
 
 
+
+# Guard every tool this server registered. Called here rather than at the
+# top because the input schema is computed at registration: installing against
+# an empty table wraps nothing and leaves each later tool bare until the
+# first call re-wrapped it. meta_tools is left at its default, so the six
+# guardrail levers appear once, on rag-tools, instead of 108 times across
+# every client's tool list -- they all act on one shared ledger anyway.
+policy_guard.install(mcp, "game-physics")
 if __name__ == "__main__":
     mcp.run(transport="stdio")

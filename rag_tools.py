@@ -57,14 +57,22 @@ from datetime import datetime, timezone
 import numpy as np
 import requests
 
-# The PHI guard is imported, not merely present in the tree. policy_guard.py is
-# implemented, smoke-tested and imported by nothing, which is why guardrails here
-# are labels rather than behaviour; a second module with the same fate would be
-# worse than none, because its existence would read as coverage. Guarding at the
+# The PHI guard is imported, not merely present in the tree. That sentence is the
+# whole lesson of policy_guard.py, which was implemented, smoke-tested and
+# imported by nothing for months -- a guard module nothing loads reads as
+# coverage while enforcing nothing, which is worse than absent. Guarding at the
 # two write chokepoints (append_entry, publish_memory) means no publish path can
-# reach a shard without crossing it, including the background sweeper.
+# reach a shard without crossing it, including the background sweeper. This is
+# not the same thing as the generic layer policy_guard installs below: that one
+# refuses calls by rule and can only ever see arguments, this one refuses content
+# before any of it is written.
 import phi_guard
 
+
+# The guardrail layer. Imported, not merely present in the tree: a guard module
+# that nothing loads enforces nothing, which is the fault _check_policy_wiring.py
+# exists to make impossible. Installed below, once the tools exist.
+import policy_guard  # noqa: E402
 
 from mcp.server.mcpserver import MCPServer
 
@@ -8818,6 +8826,14 @@ def rag_guardrail_notes(verify: bool = True) -> str:
         return "RULES_ERROR: %s: %s" % (type(exc).__name__, exc)
 
 
+
+# Guard every tool this server registered. Called here rather than at the
+# top because the input schema is computed at registration: installing against
+# an empty table wraps nothing and leaves each later tool bare until the
+# first call re-wrapped it. meta_tools is left at its default, so the six
+# guardrail levers appear once, on rag-tools, instead of 108 times across
+# every client's tool list -- they all act on one shared ledger anyway.
+policy_guard.install(mcp, "rag-tools")
 if __name__ == "__main__":
     mcp.run(transport="stdio")
 

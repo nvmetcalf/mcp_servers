@@ -6,10 +6,10 @@
 Writes _scratch/_verify_report.txt, streaming one line per gate as it finishes, and
 ends with an explicit trailer:
 
-    [RUN STARTED] pid=... gates=26
+    [RUN STARTED] pid=... gates=27
     [PASS] rules name only real tools  (_check_rules.py)
     ...
-    [RUN COMPLETE] pid=... gates=26 passed=26 failed=0 missing=0 verdict=PASS
+    [RUN COMPLETE] pid=... gates=27 passed=27 failed=0 missing=0 verdict=PASS
 
 THE TRAILER IS THE CONTRACT. A report with no `[RUN COMPLETE]` line was INTERRUPTED --
 by a killed shell, a machine reboot, or the next foreground command this tool starts,
@@ -70,6 +70,8 @@ GATES = [
      "_import_probe_test.py", [], ROOT, 300),
     ("the PHI guard is wired into every shard write path",
      "_check_phi_wiring.py", [], ROOT, 300),
+    ("the guardrail layer is installed on every server and refuses for real",
+     "_check_policy_wiring.py", [], ROOT, 600),
     ("the XNAT and LONI tools are off unless explicitly opted into",
      "_check_archives_disabled.py", [], ROOT, 300),
     ("a RAG model role can be served from another machine, safely",

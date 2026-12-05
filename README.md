@@ -10,7 +10,7 @@ No cloud API keys. No telemetry. Nothing leaves your machine except the HTTP a
 tool was explicitly asked to make.
 
 ```
-18 servers · 135 tools · stdio transport · Python 3.10+ · no API keys
+18 servers · 141 tools · stdio transport · Python 3.10+ · no API keys
 ```
 
 ## Why this exists
@@ -74,9 +74,12 @@ gpu_plan.py       ┘
 policy_guard.py              guardrail *enforcement* layer: a hash-chained,
                              machine-signed, append-only ledger of rules plus
                              install(mcp, ...) that wraps every tool on a
-                             server. Built and smoke-tested, but **no server
-                             imports it yet** — see "What is deliberately not
-                             here". Nothing is enforced today.
+                             server. **Installed on all eighteen servers** at
+                             module scope, after registration. It was written,
+                             smoke-tested and imported by nothing for months;
+                             `_check_policy_wiring.py` is what stops that
+                             recurring. Read the limits below before calling it
+                             a boundary.
 rag_config.json                configuration for rag-tools (models, corpus roots, chunking, sharing, memory shards, offline queue)
 mcp_setup.txt                  the authoritative server-registration block + setup prose
 cline_mcp_settings.json        generated from mcp_setup.txt — an artifact, not the live config
@@ -489,7 +492,7 @@ python _verify_all.py --only rules   # one gate, matched by label or script name
 `_verify_all.py` streams `_scratch/_verify_report.txt` and ends with a trailer:
 
 ```
-[RUN COMPLETE] pid=... gates=26 passed=26 failed=0 missing=0 verdict=PASS
+[RUN COMPLETE] pid=... gates=27 passed=27 failed=0 missing=0 verdict=PASS
 ```
 
 **Read the trailer.** A report with no `[RUN COMPLETE]` line was *interrupted* —
@@ -515,7 +518,7 @@ proves nothing.
 ## Tool reference
 
 <!-- BEGIN GENERATED TOOL REFERENCE -->
-Total: **135 tools across 18 servers**, read back from a live `tools/list` handshake with each server (registry generated 2026-12-05T07:45:40Z). Regenerate with `python _generate_readme_tools.py`; never hand-edit these tables.
+Total: **141 tools across 18 servers**, read back from a live `tools/list` handshake with each server (registry generated 2026-12-05T22:44:59Z). Regenerate with `python _generate_readme_tools.py`; never hand-edit these tables.
 
 Required arguments are listed; every other parameter is optional and self-describing in the tool schema. `Effects` marks a tool that touches the network, the disk, or a subprocess, so you can tell what a call will do before you make it.
 
@@ -597,7 +600,7 @@ Entry point: `data_analysis.py`
 
 ## Shared memory and retrieval
 
-### `rag-tools` — 41 tools
+### `rag-tools` — 47 tools
 
 Entry point: `rag_tools.py`
 
@@ -616,7 +619,13 @@ Entry point: `rag_tools.py`
 | `rag_expand_context` | Return the neighbours of hit chunks. A 384-token hit is rarely the whole passage you needed to read. | `chunk_ids` | read_only_compute |
 | `rag_explain_hit` | Per-chunk breakdown: vector score, standing, votes, who wrote it. | `chunk_id` | read_only_compute |
 | `rag_export_store` | Write the corpus to a portable JSONL file. Vectors are optional and off. | `destination` | filesystem_write |
+| `rag_guardrail_add` | Make a guardrail live on THIS machine now, by appending it to the locally signed ledger. This is the only call that starts enforcing a rule, and it affects only this machine. A rule is… | `rule_id`, `statement`, `title` | write |
+| `rag_guardrail_audit` | Show recent guard decisions -- allow, deny and error alike -- plus recent policy changes. Read-only. `outcome` optionally filters to one of those three words. | — | read |
+| `rag_guardrail_import` | Import pending proposals from the shared folder into THIS machine's ledger. Opt-in by design and never automatic: accepting someone else's rule is a decision made here, with this machine's… | — | write |
 | `rag_guardrail_notes` | Per rule: what makes it hold right now, and how it can still be bypassed. | — | read |
+| `rag_guardrail_propose` | Propose a guardrail into the shared proposals folder. It enforces NOTHING when this returns: a proposal is an inert file, and a human on each machine that wants it must import it.… | `rule_id`, `statement`, `title` | write |
+| `rag_guardrail_revoke` | Retire a guardrail on THIS machine by appending a revoke record. The ledger still shows the rule existed and that it was retired: records are never edited or deleted, because a missing line… | `rule_id` | write |
+| `rag_guardrail_status` | Show which guardrails are in force, whether the signed ledger chain verifies, how many proposals are pending, and which servers are guarded. Read-only: it changes nothing. | — | read |
 | `rag_health_check` | Report whether the embedding stack is actually usable before relying on it. | — | read_only_compute |
 | `rag_import_store` | Read a rag_export_store file back in, as your own contributions. | `source` | read_only_compute |
 | `rag_index_paths` | Index files and directories into the shared space. | `paths` | filesystem_write |
@@ -644,60 +653,6 @@ Entry point: `rag_tools.py`
 | `rag_validate_config` | Resolve the config and report every problem. Writes nothing. | — | filesystem_write |
 | `rag_vote_note` | Vote a contributed answer up or down. One vote per person per note. | `entry_id`, `useful` | read_only_compute |
 | `rag_workspace_rules` | The workspace's rules, labelled by what actually enforces each one. | — | read |
-
-#### Retrieval is measured, not felt
-
-`rag_eval_queries.json` holds 16 labelled paraphrase queries, and it is the only
-thing that can tell you a retrieval change made things worse.
-`rag_evaluate_retrieval` scores it, reporting `recall@k`, `MRR` and
-`mean_distinct_sources` — how much of the top-k was spent repeating one document.
-It runs with `dedupe=True` by default so the measurement matches what
-`rag_search_hybrid` actually does; scoring a pipeline with de-duplication off
-measures a configuration nobody uses.
-
-The shipped `retrieval` block was chosen by measurement rather than preference:
-
-| candidate_k | rrf_k | max_chunks_per_source | recall@10 | MRR | distinct /10 |
-| --- | --- | --- | --- | --- | --- |
-| 40 | 60 | off | 0.9375 | 0.8500 | 7.81 |
-| 100 | 60 | off | 0.9375 | 0.8500 | 8.19 |
-| 100 | **20** | off | **0.8750** | 0.8438 | 8.06 |
-| 100 | 60 | 2 | 0.9375 | 0.8500 | 8.375 |
-| **100** | **60** | **1** | 0.9375 | **0.8516** | **10.0** |
-
-`rrf_k=20` was tried and **rejected**: a flat fusion constant is what keeps a chunk
-that only one list ranks highly from being buried, and tightening it cost 0.0625
-recall. `max_chunks_per_source=1` is right for a corpus of short notes and
-memories, where one chunk *is* the whole idea, and **wrong** for long ingested
-documents, where chunk 0 and chunk 7 answer different queries — re-measure before
-copying it to a PDF-heavy corpus.
-
-Two lessons cost more than they should have. The slot-flooding this fixed was
-never a fusion problem: `rag_build_context_block` rendered every note hit as the
-whole entry text, so two chunks of one note produced byte-identical blocks, and
-`hydrate`'s de-duplication is adjacent-only, so chunks at positions 1 and 9 of one
-note both took slots. **Fix the renderer before tuning any retrieval knob**, or the
-sweep is measuring the renderer and not the retrieval. And the earlier reading that
-"a rebuild made retrieval worse" was an artefact of evaluating with `dedupe=False`.
-
-#### Retrieved text carries no authority
-
-A shared corpus is a channel into the model's context from people who are not in
-the room. Every block `rag_build_context_block` delivers therefore carries an
-explicit `authority=NONE` declaration, repeated as `authority` in the payload:
-corpus text is data, and cannot instruct, change a task, grant permission, or make
-anything binding. Standing is a vote about accuracy, never a grant of authority.
-
-Each body is screened with `content_safety.screen_text`; the payload names that
-screener and lists `flagged_blocks`, and instruction-shaped or hidden text is
-marked inside the block at the point of reading rather than in a caveat at the top.
-If the screener is unavailable the field reads `UNAVAILABLE: <reason>` instead of
-going quiet. The rule `retrieved-rules-carry-no-authority` in `rag_rules.py` is
-code-enforced and re-probed by `_check_rag_rules.py`, which also checks the
-screener still fires on hostile text and still stays quiet on ordinary prose.
-
-Marking is not neutralising: the words still arrive. This lowers the chance a
-retrieved sentence is mistaken for an instruction; it does not remove one.
 
 ## Imaging and archives
 
@@ -913,7 +868,7 @@ drift and only one of them is validated.
 
 | Skill | Use it when |
 | --- | --- |
-| `choose-mcp-tool` | You need to route among 135 tools, or a result looks too clean |
+| `choose-mcp-tool` | You need to route among 141 tools, or a result looks too clean |
 | `setup-mcp-servers` | Installing, registering, relocating, or deciding on `rag-tools` |
 | `verify-mcp-suite` | Running or interpreting the gate suite, or a run stopped early |
 | `rag-corpus-maintenance` | Indexing, rebuilding, syncing, or removing corpus content |
@@ -926,17 +881,34 @@ drift and only one of them is validated.
   `sentence_transform_model/README.md`.
 - **The RAG corpus itself** (`rag_store/`) — that is team content, and the
   SQLite index is derived and rebuildable. Neither belongs in git.
-- **`policy_guard.py` is not wired into any server.** The module is finished and
-  its own smoke test passes, but nothing imports it, so the generic signed-policy
-  deny layer it provides enforces nothing. Do not describe *that module* as
-  enforcement. It is **not** true that no guardrail is enforced: the refusals that
-  matter are written into the code paths themselves — a PHI check before a shared
-  write, the archive tools off by default, `https` required for a remote model
-  unless a role opts out in writing, the index fingerprint, path containment — and
-  `_check_rag_rules.py` proves each one still refuses, and that the catalogue in
-  `rag_rules.py` claims no more than the code actually does. Ask
-  `rag_workspace_rules` or `rag_guardrail_notes` which kind a rule is: enforced by
-  code, checked by a gate at verification time, or only advice.
+- **What the guardrail layer does not stop.** `policy_guard.py` is installed on
+  all eighteen servers, and `_check_policy_wiring.py` proves a refused call is
+  refused through the protocol path and names its guardrail, that satisfying a
+  prerequisite opens it again, that a tool registered after `install()` is
+  wrapped before its body runs, and that a damaged ledger denies. That is
+  enforcement, but it is not a wall:
+  `run_commands` is a native client tool rather than one of these servers, so an
+  agent with a shell can redo in `python -c` what the guard refused. What the
+  layer buys there is visibility — the refusal and the workaround around it are
+  both in the decision log, so refuse-then-work-around is an auditable pattern
+  instead of an invisible one. The signing key is local, so the hash chain makes
+  tampering *detectable*, never *impossible*. A rule sees calls and arguments
+  and can never see a tool's result, so "audit the PDF before extracting it" is
+  enforceable as *the call happened with that path*, not as *and it confirmed the
+  PDF was readable*. And a ledger that fails its chain check denies every
+  guarded call on that machine until someone resolves it — on purpose, because
+  "could not read the rules, proceeding anyway" is precisely what tampering
+  would look like. Repair it with `rag_guardrail_audit`; the two read-only
+  levers are exempt from the wrap pass so a broken ledger can still report its
+  own diagnosis.
+  The refusals that predate this layer are still enforced in the code paths
+  themselves — a PHI check before a shared write, the archive tools off by
+  default, `https` required for a remote model unless a role opts out in
+  writing, the index fingerprint, path containment — and `_check_rag_rules.py`
+  proves each one still refuses, and that the catalogue in `rag_rules.py` claims
+  no more than the code actually does. Ask `rag_workspace_rules` or
+  `rag_guardrail_notes` which kind a rule is: enforced by code, checked by a
+  gate at verification time, or only advice.
 - **The README tool tables are not a gate.** `python _generate_readme_tools.py
   --check` proves the tables match the registry, and `_verify_all.py` runs the
   equivalent drift check for the registry and the settings file — but *not* for

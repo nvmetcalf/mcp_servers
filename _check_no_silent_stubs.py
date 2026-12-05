@@ -161,6 +161,15 @@ def main() -> int:
         gate.abort("registry has no servers; refusing to certify an empty set")
 
     modules = dict(gl.SERVER_MODULES)
+    guard_path = _workspace.join(gl.GUARD_MODULE)
+    guard_levers = set(gl.guard_tool_names())
+    guard_funcs = {}
+    if os.path.isfile(guard_path):
+        try:
+            guard_funcs = tool_functions(guard_path, guard_levers)
+        except (OSError, UnicodeDecodeError, SyntaxError) as exc:
+            gate.fail("%s cannot be inspected, so the guardrail levers cannot be "
+                      "resolved to a body: %s" % (gl.GUARD_MODULE, exc))
     checked = 0
     caps = []
     for server, spec in sorted(servers.items()):
@@ -184,8 +193,16 @@ def main() -> int:
         for name in sorted(names):
             func = funcs.get(name)
             if func is None:
-                gate.fail("%s: %s is registered but no such function exists in %s"
-                          % (server, name, module))
+                # The guardrail levers are registered by policy_guard.install()
+                # through add_tool, so their bodies live in policy_guard.py and
+                # not in the server that advertises them. Resolve them there
+                # rather than wave the name through: a lever is still a tool in
+                # tools/list, and rag_guardrail_add that did nothing would be
+                # exactly as misleading here as a stub in rag_tools.py.
+                func = guard_funcs.get(name)
+            if func is None:
+                gate.fail("%s: %s is registered but no such function exists in "
+                          "%s or %s" % (server, name, module, gl.GUARD_MODULE))
                 continue
             checked += 1
             stub = _is_stub(func)

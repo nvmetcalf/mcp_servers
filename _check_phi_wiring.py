@@ -2,10 +2,14 @@
 
 Why this is a gate and not just a code path
 -------------------------------------------
-policy_guard.py is the cautionary case in this repo: implemented, smoke-tested,
-and imported by nothing. A guard that exists but is not wired is worth exactly
-what no guard is worth, and the failure is invisible -- every call still returns
-a plausible success, because the only thing missing is a refusal.
+policy_guard.py was the cautionary case in this repo: implemented, smoke-tested,
+and imported by nothing for months. A guard that exists but is not wired is worth
+exactly what no guard is worth, and the failure is invisible -- every call still
+returns a plausible success, because the only thing missing is a refusal. It is
+wired now, and _check_policy_wiring.py is what keeps it wired. This gate still
+owns the PHI path on its own, because the generic layer sees calls and arguments
+and can never read the content of a shard, so no ledger rule could ever have
+substituted for this one.
 
 So the assertions here are about the wiring and the paths, not about the
 detector's patterns (phi_guard.selftest() owns those). Three things get pinned:
