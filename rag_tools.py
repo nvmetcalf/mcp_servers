@@ -2042,13 +2042,45 @@ def _drop_chunks(conn, entry_ids) -> int:
     return len(ids)
 
 
-def apply_record(conn, rec: dict, me: str):
+def _ingest_refusal_note(rec, scan, author, origin):
+    """Why an imported record was refused, with no identifier in it.
+
+    This note goes into the sync summary, which goes into tool output and from
+    there into model context, so it names rules, fields, the author and the shard
+    -- never the matched value. A refusal that quoted the PHI it had just found
+    would move the identifier from a shard nobody happens to read into every
+    transcript that reads a sync report, which is a worse leak than the one it
+    was refusing.
+    """
+    rules = ", ".join(scan.get("refused_by") or ["unknown"])
+    fields = ", ".join(sorted({str(f.get("field", "?"))
+                               for f in scan.get("findings", [])
+                               if f.get("tier") == "refuse"})) or "?"
+    return ("PHI_GUARD_REFUSED: record %s from contributor %s in shard %s was not "
+            "indexed -- it matches %s in field(s) %s. The matched value is not "
+            "repeated here on purpose. Nothing from that record reached this "
+            "machine's index, and the tail offset moves past it, so re-syncing "
+            "will not quietly index it later. The shard file itself is left "
+            "untouched: only its author can withdraw it, so the fix is to ask "
+            "them to remove it rather than to re-import it."
+            % (str(rec.get("id") or "")[:12], author, origin or "?", rules,
+               fields))
+
+
+def apply_record(conn, rec: dict, me: str, cfg=None):
     """Apply one log record. (action, notes), action in
     applied / duplicate / refused / ignored.
 
     Replaying the same log on a second machine converges on the same entries.
     The author field is a claim, not a permission: it is checked against what the
     record is allowed to touch.
+
+    `cfg` carries the PHI guard settings and defaults to None, which resolves to
+    the guard's own defaults -- enabled, all rules on. A caller that forgets to
+    thread cfg through therefore gets the guard running at full strength rather
+    than silently switched off, which is the direction this has to fail: the hole
+    being closed here is a path that stopped checking, and a defaulted argument
+    that turned checking off would reopen it in the exact refactor that mattered.
     """
     op = rec.get("op")
     if op not in OPS:
@@ -2064,11 +2096,13 @@ def apply_record(conn, rec: dict, me: str):
         return "ignored", ["record with no id skipped"]
     origin = os.path.basename(str(rec.get("_shard") or ""))
     if op in ("put_doc", "put_note", "put_mem"):
-        return _apply_put(conn, rec, me, author, visibility, entry_id, origin)
-    return _apply_relation(conn, rec, me, op, author, visibility, entry_id, origin)
+        return _apply_put(conn, rec, me, author, visibility, entry_id, origin,
+                          cfg)
+    return _apply_relation(conn, rec, me, op, author, visibility, entry_id,
+                           origin, cfg)
 
 
-def _apply_put(conn, rec, me, author, visibility, entry_id, origin):
+def _apply_put(conn, rec, me, author, visibility, entry_id, origin, cfg=None):
     op = rec.get("op")
     text = str(rec.get("text") or "")
     source_id = str(rec.get("source_id") or "")
@@ -2081,6 +2115,27 @@ def _apply_put(conn, rec, me, author, visibility, entry_id, origin):
     if conn.execute("SELECT 1 FROM entry WHERE entry_id = ?",
                     (entry_id,)).fetchone():
         return "duplicate", []
+    # The ingest half of the PHI guard, and the reason it belongs here rather than
+    # only at append time. append_entry checks what THIS machine is about to
+    # write; nothing at all checked what somebody else's shard had already
+    # delivered. A correctly named shard file placed in the share under a
+    # different contributor id -- or by any process holding write access to that
+    # folder, which is a network drive -- was tailed straight into the local index
+    # and became retrievable, and rag_remove_source then refused to withdraw it as
+    # NOT_YOURS. That was the one path into a corpus whose write paths were all
+    # supposedly guarded, and it is why "guarded on write" was never the same claim
+    # as "guarded".
+    #
+    # The position of this call is load-bearing twice. It sits after the
+    # content-hash and duplicate checks so a refusal can never re-report a record
+    # that is already indexed, and it sits BEFORE the stale-replacement below,
+    # because a refusal must not delete the previous good version of a source it
+    # declined to replace. Refusing has to change nothing.
+    refusal, scan = phi_guard_check(cfg or {}, rec,
+                                    "a shard record being imported from %s"
+                                    % (origin or "the share"))
+    if refusal:
+        return "refused", [_ingest_refusal_note(rec, scan, author, origin)]
     # Latest write wins per (source_id, contributor), so re-indexing a changed
     # file replaces that contributor's chunks instead of leaving both versions
     # retrievable at the same time.
@@ -2118,8 +2173,18 @@ def _apply_put(conn, rec, me, author, visibility, entry_id, origin):
     return "applied", []
 
 
-def _apply_relation(conn, rec, me, op, author, visibility, entry_id, origin):
+def _apply_relation(conn, rec, me, op, author, visibility, entry_id, origin,
+                    cfg=None):
     """tombstone, vote, status and memory_vote: records about other records."""
+    # Guarded for the same reason as the put path, not for symmetry's sake: a vote
+    # carries a free-text `note` and a tombstone carries a reason, and both are
+    # stored. Those small fields are where a name actually turns up -- which is
+    # exactly why SCANNABLE_FIELDS covers them on the write side.
+    refusal, scan = phi_guard_check(cfg or {}, rec,
+                                    "a shard relation imported from %s"
+                                    % (origin or "the share"))
+    if refusal:
+        return "refused", [_ingest_refusal_note(rec, scan, author, origin)]
     if op == "memory_vote":
         return _apply_memory_vote(conn, rec, me, author, visibility, entry_id,
                                   origin)
@@ -2209,7 +2274,8 @@ def sync_shards(conn, cfg):
     drained = drain_outbox(cfg)
     inventory = shard_inventory(cfg)
     summary = {"shards": 0, "new_records": 0, "applied": 0, "duplicates": 0,
-               "refused": 0, "ignored": 0, "notes": list(inventory["notes"]),
+               "refused": 0, "phi_refused": 0, "ignored": 0,
+               "notes": list(inventory["notes"]),
                "by_contributor": {},
                "import_others_shards": inventory["import_others_shards"],
                "queued_records": inventory["queued_records"],
@@ -2229,12 +2295,20 @@ def sync_shards(conn, cfg):
                 rec["_shard"] = path
                 summary["new_records"] += 1
                 try:
-                    action, notes = apply_record(conn, rec, me)
+                    action, notes = apply_record(conn, rec, me, cfg)
                 except sqlite3.Error as exc:
                     action = "ignored"
                     notes = ["record %s failed to apply: %s"
                              % (str(rec.get("id"))[:12], exc)]
                 summary[ACTION_KEYS.get(action, "ignored")] += 1
+                if any(str(n).startswith("PHI_GUARD_REFUSED") for n in notes):
+                    # Its own tally, not folded into `refused`, which also counts
+                    # tombstones that crossed an authorship line. "The share handed
+                    # me subject data and the index said no" has to be visible as a
+                    # number on its own -- it is the one signal that somebody with
+                    # write access to the share is trying to publish PHI, and it
+                    # would otherwise be indistinguishable from routine refusals.
+                    summary["phi_refused"] += 1
                 summary["notes"].extend(notes)
                 author = str(rec.get("by") or "unknown")
                 tally = summary["by_contributor"].setdefault(
@@ -4484,6 +4558,20 @@ def index_one_media(cfg, conn, me: str, path: str, kind: str, wanted: str):
                           "truncated -- a partial image decodes to garbage and would "
                           "embed as a plausible vector for content that is not this "
                           "file." % (os.path.basename(absolute), size, cap))
+    # The same ordering rule as index_one_file: nothing reaches the share before the
+    # guard has had its say. For media the scan can only cover the descriptor and
+    # the filename -- a face in a PNG is not a string and no text rule can see it,
+    # which is exactly why media_refusal above carries the defacing and modality
+    # checks instead. What this does close is a name like "jane_doe_T1w.nii.gz"
+    # landing in the shared files store while its record is being refused.
+    preflight, _pre_scan = phi_guard_check(
+        cfg, {"text": media_descriptor(kind, os.path.basename(absolute)),
+              "title": os.path.basename(absolute),
+              "uri": "file:///" + _canonical_path(absolute),
+              "visibility": wanted},
+        "this media file, before its bytes were staged to the share")
+    if preflight:
+        return "failed", preflight
     uri, sha, staged, error = stage_media(cfg, absolute, mime)
     if error:
         return "failed", error
@@ -4532,6 +4620,27 @@ def index_one_file(cfg, conn, me: str, path: str, wanted: str):
     if error:
         return "failed", error
     label = _file_source_id(path)
+    # The guard runs BEFORE the bytes are staged, not after them. stage_document
+    # copies the raw file into the shared files store, which is itself a write to
+    # the share, and the record-level guard inside publish_and_index only fired
+    # afterwards -- so a PHI-bearing document had already been published to every
+    # contributor's files store by the time its record was refused, leaving a blob
+    # that rag_remove_source cannot withdraw because a blob is not a record, and
+    # that no tombstone reaches. Refusing a write has to mean nothing was written.
+    #
+    # Scanning the full text here is deliberately stricter than scanning the
+    # summary the staged record would eventually carry: a summary is drawn from the
+    # text, so anything the final record could hold is already covered by this
+    # pass. The record guard still runs again at append time against the real
+    # record, so this is an added gate on the byte path, not a substitute for the
+    # one on the record path.
+    preflight, _pre_scan = phi_guard_check(
+        cfg, {"text": text, "title": os.path.basename(path),
+              "uri": "file:///" + _canonical_path(path),
+              "visibility": wanted},
+        "this document, before its bytes were staged to the share")
+    if preflight:
+        return "failed", preflight
     # The bytes go to the shared files store and the log gets a pointer plus a
     # summary. If staging fails -- usually because the share is not writable --
     # the text goes into the record instead, because a pointer to bytes that were

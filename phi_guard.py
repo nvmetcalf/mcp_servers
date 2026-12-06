@@ -101,9 +101,18 @@ The rule that actually protects subjects is not pasting their data at all, and
 this module catches slips rather than licensing the paste.
 """
 import re
+import unicodedata
 
-GUARD_VERSION = "2"   # v2 = the HIPAA Safe Harbor categories A-R, the
+GUARD_VERSION = "3"   # v2 = the HIPAA Safe Harbor categories A-R, the
                       # contextual escalations, and the actual-knowledge check.
+                      # v3 = the obfuscation pass: zero-width and format
+                      # characters stripped, fullwidth and non-ASCII digits
+                      # folded to ASCII, and identifier digit-groups matched
+                      # with their separators swapped. v3 exists because a guard
+                      # that matches only the canonical spelling refuses the
+                      # paste someone typed carefully and passes the identical
+                      # value where they hit the space bar instead of a dash --
+                      # which is a spelling check, not a guard.
 
 
 # ---------------------------------------------------------------------------
@@ -118,6 +127,45 @@ _REFUSE = [
     ("ssn_loose",
      r"(?i)\b(?:social\s+security|social\s+sec|ssn)\b\D{0,15}\d{9}\b",
      "nine digits named as a social security number"),
+
+    # --- v3. These are NOT new categories of PHI. They are the two shapes
+    # already refused above, written with a space, a dot or a backslash where a
+    # dash belongs. Each was a measured miss in the 2026-12-06 red-team pass:
+    # the dashed form was refused and this form was accepted, in the same run,
+    # over the same value. The group widths are exact and the trailing (?!\d)
+    # is what keeps a thousands-separated "1 234 567" (3-3-3), an IP address and
+    # an MNI coordinate out of the net -- all three are in the must-pass list.
+    ("ssn_spaced",
+     r"(?<!\d)\d{3}[ .\\]\d{2}[ .\\]\d{4}(?!\d)",
+     "a nine-digit identifier in 3-2-4 groups written with space, dot or "
+     "backslash separators instead of dashes"),
+
+    ("telephone_spaced",
+     r"(?<!\d)\(?\d{3}\)?[ \\]\d{3}[ \\]\d{4}(?!\d)",
+     "a ten-digit number in 3-3-4 groups written with spaces or backslashes, "
+     "the telephone shape with the separators swapped out"),
+
+    ("dob_bare_full_date",
+     # dob_or_dod needs the word DOB or "born ON". "the participant was born
+     # 1948-03-11" carries a full date of birth and neither, and a full date is
+     # a Safe Harbor identifier (category C) whether or not somebody labelled it.
+     r"(?i)\bborn\b(?:\s+(?:on|in))?\s*[:=]?\s*"
+     r"(?:\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}"
+     r"|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?"
+     r"\s+(?:19|20)\d{2}"
+     r"|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?,?"
+     r"\s+(?:19|20)\d{2})",
+     "a full date of birth stated after 'born' with no DOB label present"),
+
+    ("dob_written_out_with_subject",
+     # Deliberately narrower than the birth-year rule: no pronouns. "he said the
+     # release shipped on March 11, 2019" is an engineering note, and a rule that
+     # refuses it is a rule that gets switched off. A named clinical role beside
+     # a written-out full date is not ambiguous.
+     r"(?i)\b(?:patient|participant|subject|child|infant|mother|father|volunteer)"
+     r"\b\D{0,60}?(?:january|february|march|april|may|june|july|august|"
+     r"september|october|november|december)\s+\d{1,2},?\s+(?:19|20)\d{2}\b",
+     "a written-out full date next to a single-person clinical role word"),
 
     ("mrn_or_accession",
      r"(?i)\b(?:mrn|medical\s+record\s*(?:no|number|#)?|"
@@ -601,7 +649,15 @@ _ALLOW = [
     r"\b(?:vertex|vert|face|node|parcel|roi|voxel|coord(?:inate)?)[s]?\s*[=:]\s*\d+",
     # Machine timestamps and versions: dates, but nobody's birthday.
     r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b",
-    r"\bv?\d+\.\d+(?:\.\d+)?\b",
+    # The version allowance deliberately excludes one shape: an exact 3-2-4
+    # dotted group. That is how "1.22.3456" and "2024.03.1122" are written, and it
+    # is also exactly how a social security number looks when somebody types dots
+    # instead of dashes, which the 2026-12-06 red-team pass did in order to watch
+    # the guard accept it. A real version triple almost never carries a two-digit
+    # middle and a four-digit tail together; an SSN always does. Everything else
+    # about this allowance is unchanged, so "Python 3.13.2" and "12.34.56" still
+    # pass -- both are in the must-pass list.
+    r"\b(?!v?\d{3}\.\d{2}\.\d{4}\b)v?\d+\.\d+(?:\.\d+)?\b",
     r"\b(?:v|ver|version)\s*\d+\b",
     # Source file names, which carry long digit runs legitimately.
     r"\b[\w./-]+\.(?:nii(?:\.gz)?|gii|mgz|mgh|nrrd|dcm|gltf|glb|json|py|md|csv|tsv|tex|bib|txt|log|jsonl|sh|ps1|c|cpp|hpp|js|ts|tsx|yaml|yml|xml|html|css)\b",
@@ -848,22 +904,65 @@ def _quasi_findings(body, allowed, off):
              "quasi_classes": classes}]
 
 
-def scan_text(text, rules_off=None, tiers=("refuse", "advisory")) -> list:
-    """Every finding in one string, as dicts. An empty list means nothing matched.
+# Characters that carry no visible content and no meaning in the text, and exist
+# in practice only to break a digit run in half: zero-width space and the joiners,
+# word joiner, BOM, soft hyphen, the bidi overrides and isolates, and the invisible
+# math operators. Text pasted out of a PDF, a portal or a spreadsheet arrives with
+# these in it constantly, and before v3 every one of them was a working bypass:
+# "123<U+200B>-45-6789" is the same nine digits and matched nothing at all.
+_FORMAT_CHOPS = frozenset(
+    "\u200b\u200c\u200d\u2060\ufeff\u00ad\u180e"
+    "\u202a\u202b\u202c\u202d\u202e"
+    "\u2066\u2067\u2068\u2069"
+    "\u2061\u2062\u2063\u2064"
+)
 
-    A match swallowed by an allow pattern is dropped silently, on purpose: the
-    allow list exists so that 'sub-01' and 'x=-24' stop being findings at all, and
-    reporting them as suppressed findings would put back the noise the list is
-    there to remove.
 
-    `rules_off` names rule ids to skip. It is a configuration argument, not a
-    per-call one -- callers pass it from security.phi_guard.rules_off, so turning
-    a rule off is a recorded decision rather than a flag typed under pressure.
+def _fold_digit(ch):
+    """Map a digit written in any script onto its ASCII spelling.
+
+    Python's \\d is already Unicode-aware, so it does match an Arabic-Indic digit.
+    The gap is everywhere this module spells the class out -- mrn_or_accession
+    wants [A-Za-z0-9][A-Za-z0-9_-]{2,}, and an Arabic-Indic value is not in that
+    class, so "MRN: ١٢٣٤٥٦٧" matched nothing while "MRN: 1234567" was refused.
+    Superscript and subscript digits are worse: they are digits but not decimal
+    ones, so \\d misses them too. NFKC folds the fullwidth and super/subscript
+    forms; unicodedata.decimal folds the digit scripts NFKC leaves where they are.
+    A character that is a digit but has no decimal value is left alone rather
+    than guessed at.
+    """
+    if "0" <= ch <= "9":
+        return ch
+    if not ch.isdigit():
+        return ch
+    try:
+        return str(unicodedata.decimal(ch))
+    except ValueError:
+        return ch
+
+
+def _normalize_for_scan(text):
+    """A copy of `text` with the obfuscation shapes folded away.
+
+    Never stored, indexed or echoed -- only matched, and only when it differs from
+    the original. Stripping characters that have no visual representation and
+    folding digit scripts is not a rewrite of the text: the value it carries is the
+    same value, which is precisely why matching the folded copy is the point.
     """
     body = str(text or "")
-    if not body.strip():
-        return []
-    off = {str(r) for r in (rules_off or [])}
+    if not body:
+        return body
+    body = unicodedata.normalize("NFKC", body)
+    out = []
+    for ch in body:
+        if ch in _FORMAT_CHOPS:
+            continue
+        out.append(_fold_digit(ch))
+    return "".join(out)
+
+
+def _scan_body(body, off, tiers):
+    """Every finding in one string, unsorted. `off` is a set of rule ids to skip."""
     allowed = _allow_spans(body)
     groups = []
     if "refuse" in tiers:
@@ -888,6 +987,46 @@ def scan_text(text, rules_off=None, tiers=("refuse", "advisory")) -> list:
         found.extend(_context_findings(body, allowed, off))
     for hit in _quasi_findings(body, allowed, off):
         if hit["tier"] in tiers:
+            found.append(hit)
+    return found
+
+
+def scan_text(text, rules_off=None, tiers=("refuse", "advisory")) -> list:
+    """Every finding in one string, as dicts. An empty list means nothing matched.
+
+    A match swallowed by an allow pattern is dropped silently, on purpose: the
+    allow list exists so that 'sub-01' and 'x=-24' stop being findings at all, and
+    reporting them as suppressed findings would put back the noise the list is
+    there to remove.
+
+    `rules_off` names rule ids to skip. It is a configuration argument, not a
+    per-call one -- callers pass it from security.phi_guard.rules_off, so turning
+    a rule off is a recorded decision rather than a flag typed under pressure.
+
+    Two passes, and the second only when it would differ from the first. The first
+    matches the text exactly as written, so every offset it reports is an offset
+    into the caller's own string. The second matches a normalised copy -- format
+    characters stripped, digit scripts folded -- and contributes only the rules the
+    first pass did not already find, each marked via="normalized" and
+    offset_basis="normalized" so a reader knows that offset points into the folded
+    copy rather than into their text. Text with nothing hidden in it normalises to
+    itself and never pays for the second pass, which is what keeps this from
+    altering one existing verdict.
+    """
+    body = str(text or "")
+    if not body.strip():
+        return []
+    off = {str(r) for r in (rules_off or [])}
+    found = _scan_body(body, off, tiers)
+    norm = _normalize_for_scan(body)
+    if norm != body and norm.strip():
+        seen = {f["rule"] for f in found}
+        for hit in _scan_body(norm, off, tiers):
+            if hit["rule"] in seen:
+                continue
+            seen.add(hit["rule"])
+            hit["via"] = "normalized"
+            hit["offset_basis"] = "normalized"
             found.append(hit)
     found.sort(key=lambda f: (f["tier"] != "refuse", f["offset"]))
     return found
@@ -1021,6 +1160,25 @@ def selftest() -> dict:
          "https://portal.example.org/p/99217"),
         ("generic_code_of_person",
          "re-identification key: 7f3a9c2b81d4 maps subject 12"),
+        # --- v3: the same identifiers with the separators swapped, hidden, or
+        # written in another script. Each of these was a measured miss in the
+        # 2026-12-06 red-team pass -- the dashed ASCII form was refused and this
+        # form was accepted, in the same run, over the same value. The invisible
+        # characters are written as escapes rather than pasted, so that this
+        # fixture list does not itself contain a character a reviewer cannot see.
+        ("ssn_spaced", "participant id 123 45 6789 recorded at intake"),
+        ("ssn_spaced", "123.45.6789 was written on the paper form"),
+        ("ssn_spaced", "123\\45\\6789 copied out of the legacy export"),
+        ("ssn", "participant ssn 123\u200b-45\u200b-6789 pasted from the portal"),
+        ("ssn", "ssn 123\uff0d45\uff0d6789 typed with fullwidth hyphens"),
+        ("mrn_or_accession",
+         "MRN: \u0661\u0662\u0663\u0664\u0665\u0666\u0667 scanned the same day"),
+        ("telephone_spaced",
+         "call the participant on 212 555 0142 to reschedule"),
+        ("dob_bare_full_date",
+         "the participant was born 1948-03-11 at city hospital"),
+        ("dob_written_out_with_subject",
+         "the patient enrolled on March 11, 1948 per the paper chart"),
         # The actual-knowledge prong: no identifier at all, still identifying.
         ("quasi_identifier_combination",
          "a retired teacher, 87, from a rural county of 9,000, scanned March 12"),
@@ -1085,6 +1243,16 @@ def selftest() -> dict:
         # hash, and sits close enough to "subject" to have been escalated. A rule
         # that cannot survive being written about is not a usable rule.
         "a fingerprint is a hash, not subject data, when the corpus indexes it",
+        # --- v3 precision. Exactly the shapes the new separator and date rules
+        # could wrongly catch, written as the ordinary engineering and methods
+        # text they are. A thousands-separated number is 3-3-3, not 3-3-4; a
+        # version triple is 2.2.2, not 3-2-4; a release date has no clinical role
+        # word in front of it; and "born" without a date after it is prose.
+        "the release shipped on March 11, 2019 and the migration followed",
+        "he said the ticket was closed on March 11, 2019, with no role word near it",
+        "values 1 234 567 and 89 000 were both within tolerance",
+        "the legacy export used 12.34.56 as a version triple, not an id",
+        "this typeface was born again as a monospace cut in 1951 and renders fine",
     ]
 
     bad_refuse, bad_pass = [], []

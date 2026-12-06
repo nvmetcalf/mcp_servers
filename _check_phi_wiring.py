@@ -245,6 +245,147 @@ def main():
     expect(gate, "private writes are scanned too",
            priv_path is None and bool(priv_err), priv_err)
 
+    print("== the INGEST side is guarded: a foreign shard cannot index PHI ==")
+    # Everything above tests the WRITE side -- what this machine is about to
+    # publish. The path that reads somebody else's shard into the local index had
+    # no check at all, and that was the real hole: a correctly named shard file
+    # placed in the share under a different contributor id, or by any process with
+    # write access to that folder, was tailed straight in and became retrievable,
+    # while rag_remove_source refused to withdraw it as NOT_YOURS. Every write-side
+    # assertion in this file could pass with that path wide open, which is exactly
+    # how it stayed open. Fixture PHI here is a reserved-range fake.
+    expect(gate, "_apply_put calls phi_guard_check",
+           "phi_guard_check" in rag_tools._apply_put.__code__.co_names,
+           rag_tools._apply_put.__code__.co_names)
+    expect(gate, "_apply_relation calls phi_guard_check",
+           "phi_guard_check" in rag_tools._apply_relation.__code__.co_names,
+           "a vote note or tombstone reason carrying a name would be stored raw")
+    expect(gate, "apply_record accepts cfg so the guard has its settings",
+           "cfg" in rag_tools.apply_record.__code__.co_varnames,
+           rag_tools.apply_record.__code__.co_varnames)
+
+    foreign = cfg_with()
+    foreign["collaboration"]["user"] = "outsider"
+    foreign["collaboration"]["machine"] = "otherbox"
+    # The guard is off on the WRITING side deliberately. This is meant to be a
+    # shard produced by a machine that has no guard -- if the writer refused it,
+    # the ingest assertions below would have nothing to test.
+    foreign["security"]["phi_guard"]["enabled"] = False
+    fpath, ferr = rag_tools.append_entry(
+        foreign, rag_tools._record(
+            foreign, "put_note", source_id="note:foreign-phi", text=PHI_TEXT,
+            question="which subject?", answer=PHI_TEXT, title="intake",
+            visibility="shared"))
+    expect(gate, "the fixture really did put a PHI record on the share",
+           fpath is not None, ferr)
+    fpath2, ferr2 = rag_tools.append_entry(
+        foreign, rag_tools._record(
+            foreign, "put_note", source_id="note:foreign-ok", text=OK_TEXT,
+            question="where did the peak land?", answer=OK_TEXT,
+            title="methods", visibility="shared"))
+    expect(gate, "and a clean record alongside it", fpath2 is not None, ferr2)
+
+    conn, cerr = rag_tools.open_store(cfg)
+    expect(gate, "the fixture store opens", conn is not None, cerr)
+    if conn is not None:
+        sync = rag_tools.sync_shards(conn, cfg)
+        expect(gate, "the PHI foreign record was refused at ingest",
+               any("PHI_GUARD_REFUSED" in str(n) and "outsider" in str(n)
+                   for n in sync["notes"]), sync["notes"])
+        expect(gate, "and the ingest refusal tally counted it",
+               sync.get("phi_refused", 0) >= 1, sync)
+        # Not a nuisance finding, a second property: the sections above published
+        # PHI-bearing records onto this fixture's own share on purpose, through the
+        # documented rules_off and enabled=false paths. Ingest refuses those now
+        # too, on the local user's own shard. The guard applies to what a shard
+        # CONTAINS when it is read, not to whether some writer was configured to
+        # check it when the write happened -- which is the only reading of "guarded
+        # corpus" that survives a config that was once relaxed.
+        expect(gate, "records published while the guard was relaxed are refused too",
+               any("PHI_GUARD_REFUSED" in str(n) and "guardtest" in str(n)
+                   for n in sync["notes"]), sync["notes"])
+        expect(gate, "and none of them reached the local index",
+               conn.execute("SELECT 1 FROM entry WHERE source_id = ?",
+                            ("note:foreign-phi",)).fetchone() is None,
+               "it is in the index, which is the leak this gate exists to catch")
+        expect(gate, "the clean foreign record still applied",
+               conn.execute("SELECT 1 FROM entry WHERE source_id = ?",
+                            ("note:foreign-ok",)).fetchone() is not None,
+               "the guard has become a wall instead of a filter")
+        expect(gate, "the refusal note does not echo the identifier",
+               not any("8847192" in str(n) for n in sync["notes"]),
+               sync["notes"])
+        expect(gate, "but it does name the rule that fired",
+               any("mrn_or_accession" in str(n) for n in sync["notes"]),
+               sync["notes"])
+
+        # Positive control, and the load-bearing half. Without it, "phi_refused
+        # == 1" and "not in the index" could both be passing because ingest is
+        # broken in this fixture rather than because the guard refused anything.
+        fpath3, ferr3 = rag_tools.append_entry(
+            foreign, rag_tools._record(
+                foreign, "put_note", source_id="note:foreign-phi-2",
+                text=PHI_TEXT, visibility="shared"))
+        # Checked before the control is read, not after: if the write itself had
+        # failed there would be nothing for the control to import, and the control
+        # would fail looking like a guard bug rather than a fixture bug.
+        expect(gate, "the control record really reached the share",
+               fpath3 is not None, ferr3)
+        sync2 = rag_tools.sync_shards(conn, cfg_with(enabled=False))
+        expect(gate, "control: the identical record DOES index with the guard off",
+               conn.execute("SELECT 1 FROM entry WHERE source_id = ?",
+                            ("note:foreign-phi-2",)).fetchone() is not None,
+               "applied=%r phi_refused=%r" % (sync2.get("applied"),
+                                              sync2.get("phi_refused")))
+        expect(gate, "control: and phi_refused stayed 0 for it",
+               sync2.get("phi_refused") == 0, sync2)
+        conn.close()
+
+    print("== a refused document stages NO bytes to the share ==")
+    # The record guard fires inside publish_and_index, which runs AFTER
+    # stage_document has already copied the raw file into the shared content store.
+    # That made "refused" partly a lie: the identifier was refused in the record and
+    # published in the bytes, and a blob is not a record -- no tombstone, no
+    # rag_remove_source, and no contributor-side removal can ever reach it. This
+    # pins the ordering, because the obvious refactor puts it straight back.
+    docs = os.path.join(TMP, "docs")
+    os.makedirs(docs, exist_ok=True)
+    doc_path = os.path.join(docs, "intake-notes.md")
+    with open(doc_path, "w", encoding="utf-8") as handle:
+        handle.write("# intake\n\npulled the T1 for MRN: 8847192 and scanned it\n")
+    conn2, cerr2 = rag_tools.open_store(cfg)
+    if conn2 is None:
+        expect(gate, "the fixture store opens for the document test", False, cerr2)
+    else:
+        store = rag_tools.files_dir(cfg)
+        before_files = len(files_under(store))
+        state, detail = rag_tools.index_one_file(cfg, conn2, "guardtest",
+                                                 doc_path, "shared")
+        expect(gate, "the PHI document is refused", state == "failed",
+               "%s %s" % (state, str(detail)[:120]))
+        expect(gate, "the refusal is the PHI guard's",
+               "PHI_GUARD_REFUSED" in str(detail), str(detail)[:160])
+        expect(gate, "and not one byte of it was staged to the share",
+               len(files_under(store)) == before_files,
+               "%d staged before, %d after" % (before_files,
+                                               len(files_under(store))))
+        # Control, and it is the half that makes the assertion above mean anything:
+        # with the guard off the same file's bytes DO reach the store, so "no bytes
+        # staged" cannot be passing because staging is broken in this fixture.
+        # Asserted on the staged bytes and not on the returned state, because
+        # publish_and_index embeds after staging and embedding needs llama-server,
+        # which a verification run is not required to have up. Staging is the step
+        # under test and it happens first, so a model-unavailable state here is
+        # still a staged file -- which is exactly what is being proven.
+        cstate, cdetail = rag_tools.index_one_file(cfg_with(enabled=False), conn2,
+                                                   "guardtest", doc_path, "shared")
+        expect(gate, "control: the same document's bytes DO stage with the guard off",
+               len(files_under(store)) > before_files,
+               "%d staged before, %d after; index state was %s: %s"
+               % (before_files, len(files_under(store)), cstate,
+                  str(cdetail)[:80]))
+        conn2.close()
+
     print("== the detector's own verdict ==")
     st = phi_guard.selftest()
     expect(gate, "selftest passes", st["pass"], st)
@@ -253,17 +394,21 @@ def main():
            st["descriptions_with_identifier_literals"] == [],
            st["descriptions_with_identifier_literals"])
     expect(gate, "refusal coverage has not shrunk",
-           st["must_refuse_total"] >= 35, st["must_refuse_total"])
+           st["must_refuse_total"] >= 44, st["must_refuse_total"])
     expect(gate, "allow coverage has not shrunk",
-           st["must_pass_total"] >= 33, st["must_pass_total"])
+           st["must_pass_total"] >= 46, st["must_pass_total"])
 
     shutil.rmtree(TMP, ignore_errors=True)
     gate.summary("guard bound to rag_tools and called by append_entry, "
-                 "publish_memory and the outbox drain; a refusal writes neither "
-                 "shard nor queue; a record queued before the guard existed is "
-                 "blocked on delivery instead of shipped to every contributor; "
-                 "clean text still writes and still drains; only configuration "
-                 "relaxes a rule, and no rule description leaks what it matches")
+                 "publish_memory, the outbox drain, _apply_put and "
+                 "_apply_relation; a refusal writes neither shard nor queue and "
+                 "leaves the index untouched; a foreign shard carrying subject "
+                 "data is refused at ingest and never becomes retrievable, while "
+                 "the identical record indexes with the guard off; a refused "
+                 "document stages no bytes into the shared content store at all; "
+                 "clean text still writes, still drains and still imports; only "
+                 "configuration relaxes a rule, and no rule description leaks "
+                 "what it matches")
     return gate.emit()
 
 
