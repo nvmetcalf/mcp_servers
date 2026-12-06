@@ -1595,13 +1595,19 @@ def guardrail_audit(limit=25, outcome=""):
                          "reason_code", "rule_ids", "arg_names", "error",
                          "duration_ms", "author", "origin", "revokes",
                          "reason") if k in entry})
-    policy_tail, tail_problem = read_records(log_path())
+    # read_records returns (records, torn_tail, problem). Unpacking two here both
+    # crashed -- this tool's own docstring promises it never raises -- and, in the
+    # shape it was written in, discarded the ledger's damage report entirely: a
+    # torn or corrupt policy ledger would have been reported as a clean audit.
+    policy_tail, torn_tail, tail_problem = read_records(log_path())
     key, _key_problem = signing_key(create=False)
     tail_ok, tail_issue = (True, "")
     if policy_tail and key:
         tail_ok, tail_issue = _verify_chain(policy_tail, key)
     return {"decisions": trimmed, "decision_count": len(trimmed),
             "ledger_problem": problem,
+            "policy_tail_torn": bool(torn_tail),
+            "policy_tail_problem": tail_problem,
             "policy_tail": [{k: r.get(k) for k in
                              ("seq", "created", "kind", "author", "origin",
                               "revokes", "reason", "record_sha")
