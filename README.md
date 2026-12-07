@@ -703,6 +703,12 @@ one person's directory to every reader, and on their machine it launches nothing
 which a client reports as a server that failed to start, never as a path that does
 not exist. `_check_portable_repo.py` keeps it that way.
 
+It reads HEAD, because the claim is about what is published: a local
+`rag_config.json` holding your own endpoints is a note in the report, not a failure.
+It also reads the index, so the moment a locator is `git add`ed the gate fails and
+names the file to unstage — a push does not run the suite, and after the commit it is
+too late.
+
 ## Register the servers with your agent
 
 `mcp_setup.txt` section 3 is the single source of truth. Everything else is

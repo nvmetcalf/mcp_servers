@@ -290,7 +290,8 @@ that only asserts "is it a float" passes all of them.
   tracked source (`mcp_setup.txt`) keeps its entry points relative to the repo
   root, and `_generate_settings.py` expands them when it renders. An absolute path
   in a tracked file publishes one person's directory and launches nothing on
-  anyone else's — `_check_portable_repo.py` fails the suite on one.
+  anyone else's — `_check_portable_repo.py` fails the suite on one. It reads HEAD
+  and the index, so a locator fails the moment it is staged, not after it is pushed.
 - **`_scratch/` is the only disposable directory.** Probes, repros and generated
   reports go there — never the root, never `%TEMP%`. Derive generated paths from
   `_workspace.py`; a bare `os.path.abspath("name")` resolves against the *process*

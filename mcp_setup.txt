@@ -544,7 +544,10 @@ The twenty-eight checks it wraps:
                                  a private IPv4 inside a shipped config. It reads
                                  HEAD, because the claim is about what is published
                                  -- a local rag_config.json holding this machine's
-                                 endpoints is a note, not a failure. The settings
+                                 endpoints is a note, not a failure -- and it reads
+                                 the INDEX as well, so a locator staged for commit
+                                 fails here rather than in the push, which is the
+                                 only point where stopping it is cheap. The settings
                                  artifacts that legitimately carry absolute paths are
                                  per-machine and not tracked for exactly that reason
     python _check_gate_inventory.py

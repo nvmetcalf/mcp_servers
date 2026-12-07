@@ -26,6 +26,11 @@ the suite for a local config edit would train everyone to ignore the gate. Files
 whose working copy differs from HEAD are read from HEAD and named in a note, so a
 local edit that would leak stays visible without being punished.
 
+The index is read as well. HEAD is one commit too late to be the only check: the
+push does not run the suite, so a locator that reaches the index has to be refused
+there. Staged blobs are scanned from the index rather than the working file, so an
+edit made after `git add` is not mistaken for what is staged.
+
 Without git it falls back to the working tree and says so in the summary, because
 "clean" and "clean, but only the working tree could be read" are different claims.
 """
@@ -245,6 +250,28 @@ def _walk():
     return out
 
 
+def staged_changes():
+    """Paths whose INDEX content differs from HEAD -- what a commit would publish.
+
+    HEAD alone is one commit too late: a locator staged five minutes ago is not in
+    HEAD yet, and the push that carries it does not run the suite. Reading the index
+    moves the refusal to before the commit, which is the only point where it is
+    cheap. A path listed here is scanned from the index blob, not the working file,
+    so an edit made after `git add` cannot be mistaken for what is staged.
+    """
+    listing = _git("diff", "--cached", "--name-only", "-z", "HEAD")
+    if listing is None:
+        return set()
+    return {p for p in listing.split("\0") if p}
+
+
+def staged_content(relpath):
+    """The bytes a commit would write for one path, or None if it stages a delete."""
+    if relpath.lower().endswith(SKIP_SUFFIX):
+        return None
+    return _git("show", ":%s" % relpath)
+
+
 def content_of(relpath, mode, modified):
     """The published content of one tracked file, or None if it is not text."""
     if relpath.lower().endswith(SKIP_SUFFIX):
@@ -298,12 +325,32 @@ def main() -> int:
                   "edit is deliberately not reported here: %s"
                   % (len(names), ", ".join(names[:6])
                      + (" ..." if len(names) > 6 else "")))
+
+    # Staged content is the one thing between here and published. A locator in the
+    # index is reported even though HEAD is clean, because the commit has not
+    # happened yet and this is the last cheap place to stop it.
+    staged_hits = 0
+    for relpath in sorted(staged_changes()):
+        text = staged_content(relpath)
+        if text is None:
+            continue
+        for number, kind, detail in scan_text(text, relpath, facts):
+            staged_hits += 1
+            gate.fail("STAGED %s:%d %s -- %s. A commit from this index would publish "
+                      "it. Unstage the file (git restore --staged %s) or move the "
+                      "value into a per-machine file that is not tracked"
+                      % (relpath, number, kind, detail, relpath))
+    if staged_hits:
+        return gate.emit()
+
     if flagged:
         return gate.emit()
     gate.summary("%d tracked files scanned (%s content): no machine locator. "
                  "Compared against 4 machine facts (root, home, user, host), which "
                  "are not printed here; %d file(s) skipped as binary or generated "
-                 "payload" % (scanned, mode, unreadable))
+                 "payload; the index was checked too, so nothing is staged for commit "
+                 "that HEAD does not already carry"
+                 % (scanned, mode, unreadable))
     return gate.emit()
 
 
