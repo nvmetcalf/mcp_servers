@@ -818,6 +818,38 @@ def read_files_dirs(cfg) -> list:
     return [os.path.join(r["root"], "files") for r in ordered]
 
 
+def read_media_dirs(cfg) -> list:
+    """Every media store this machine can read, write location first.
+
+    Mirrors read_files_dirs, and exists for the same reason. A media:// pointer
+    is a bare sha256 with no repository named in it, so a media record tailed
+    from a second collaboration.read_dirs entry can only be embedded if every
+    readable location's media store is searched. Resolving against paths.media_dir
+    alone meant text and docref ingested from that repository while its media
+    failed MEDIA_BYTES_MISSING -- a partial ingest that reports success.
+
+    paths.media_dir leads the list because it is where this machine writes and
+    the only one it can refresh; the configured value may also sit outside every
+    read root, in which case it is the sole location that holds local bytes.
+    Deduped on the resolved path, because by default media_dir IS
+    <shared_dir>/media and the write root would otherwise appear twice.
+    """
+    configured = _media_dir(cfg)
+    dirs = [configured] if configured else []
+    roots = read_roots(cfg)
+    ordered = ([r for r in roots if r["is_write_root"] and not r["problem"]]
+               + [r for r in roots if not r["is_write_root"] and not r["problem"]])
+    for entry in ordered:
+        dirs.append(os.path.join(entry["root"], "media"))
+    out, seen = [], set()
+    for candidate in dirs:
+        key = _real_key(candidate)
+        if key not in seen:
+            seen.add(key)
+            out.append(candidate)
+    return out
+
+
 def read_memories_dirs(cfg) -> list:
     """<root>/memories for every readable location."""
     return [os.path.join(r["root"], "memories") for r in usable_read_roots(cfg)]
@@ -4261,13 +4293,20 @@ def resolve_media_uri(uri: str, cfg):
     sha = str(uri)[len("media://"):].strip()
     if not re.match(r"^[0-9a-f]{64}$", sha):
         return None, "media reference is not a sha256: %s" % _clean(sha, 80)
-    matches = glob.glob(os.path.join(_media_dir(cfg), sha[:2], sha + ".*"))
-    if not matches:
-        return None, ("MEDIA_BYTES_MISSING: the log references %s but no such file "
-                      "exists under %s. The shard arrived without its media store, "
-                      "and the bytes are needed to embed it."
-                      % (sha[:12], _media_dir(cfg)))
-    return matches[0], None
+    # Every readable store, not just the configured one: the pointer names bytes,
+    # not a repository, and the shard that carries it may have arrived from any
+    # location in collaboration.read_dirs.
+    searched = read_media_dirs(cfg)
+    for base in searched:
+        matches = sorted(glob.glob(os.path.join(base, sha[:2], sha + ".*")))
+        if matches:
+            return matches[0], None
+    return None, ("MEDIA_BYTES_MISSING: the log references %s but no such file "
+                  "exists in any of the %d media store(s) this machine can read: "
+                  "%s. The shard arrived without its media store, and the bytes "
+                  "are needed to embed it."
+                  % (sha[:12], len(searched),
+                     ", ".join(searched) or "none configured"))
 
 
 # --------------------------------------------------------------------------

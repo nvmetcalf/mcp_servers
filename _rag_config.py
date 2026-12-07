@@ -792,10 +792,19 @@ if __name__ == "__main__":
     name, prof, _ = active_profile(cfg)
     print("model profile : %s" % name)
     print("model         : %s" % resolve(cfg, (prof or {}).get("path")))
-    store = cfg["paths"]["store_dir"]
-    print("store dir     : %s" % resolve(cfg, store))
-    print("database      : %s" % resolve(cfg, os.path.join(store,
-                                                           cfg["paths"]["database"])))
+    paths = cfg.get("paths", {}) or {}
+    co = cfg.get("collaboration", {}) or {}
+    # These are the locations the server actually uses. The summary used to
+    # derive the database from paths.store_dir, which no code reads -- so it
+    # printed a database path that has never existed, next to a label claiming
+    # store_dir held everything the server writes.
+    print("shared (write): %s" % resolve(cfg, co.get("shared_dir")))
+    print("read roots    : %s" % (", ".join(co.get("read_dirs") or [])
+                                  or "(write location only)"))
+    print("local index   : %s" % (resolve(cfg, co.get("local_index_dir"))
+                                  or "(per-user app data, keyed by shared root)"))
+    print("database file : %s" % (paths.get("database") or "rag.sqlite3"))
+    print("media store   : %s" % resolve(cfg, paths.get("media_dir")))
     print("server log    : %s" % resolve(cfg, cfg["logging"]["server_log_file"]))
     argv, cwd = build_argv(cfg)
     print(" ".join('"%s"' % a if " " in a else a for a in argv))
