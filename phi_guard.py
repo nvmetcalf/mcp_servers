@@ -14,7 +14,8 @@ Where the rules come from
 -------------------------
 The refused set is not invented here. It is the HIPAA Privacy Rule as summarised
 in the HHS OCR "Summary of the HIPAA Privacy Rule" (25 pp., last revised 05/03),
-supplied at Z:/Projects/privacysummary.pdf, sha256
+the copy this was written against being identified by content rather than by a
+path on one machine -- sha256
 5d9b0ed5336cecffd0ab569d2315f5b6de6db0eff644f7b91dfcc6454a490111:
 
   * Endnote 15 / 45 CFR 164.514(b)(2) -- the 18 Safe Harbor identifier

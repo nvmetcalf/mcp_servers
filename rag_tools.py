@@ -562,9 +562,10 @@ def _normalise_read_dirs(value) -> list:
 def _real_key(path: str) -> str:
     """A comparison key for a directory: resolved, and case-folded for Windows.
 
-    Two spellings of one share are one share. Z:\\ and \\\\blackwall\\Public are the
-    same bytes through a different redirect, and a config that lists both would
-    otherwise tail every shard file twice and report twice the contributors.
+    Two spellings of one share are one share. A mapped drive letter and the UNC
+    path it maps are the same bytes through a different redirect, and a config that
+    lists both would otherwise tail every shard file twice and report twice the
+    contributors.
     """
     try:
         return os.path.normcase(os.path.realpath(path))

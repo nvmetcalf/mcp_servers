@@ -6,10 +6,10 @@
 Writes _scratch/_verify_report.txt, streaming one line per gate as it finishes, and
 ends with an explicit trailer:
 
-    [RUN STARTED] pid=... gates=27
+    [RUN STARTED] pid=... gates=28
     [PASS] rules name only real tools  (_check_rules.py)
     ...
-    [RUN COMPLETE] pid=... gates=27 passed=27 failed=0 missing=0 verdict=PASS
+    [RUN COMPLETE] pid=... gates=28 passed=28 failed=0 missing=0 verdict=PASS
 
 THE TRAILER IS THE CONTRACT. A report with no `[RUN COMPLETE]` line was INTERRUPTED --
 by a killed shell, a machine reboot, or the next foreground command this tool starts,
@@ -51,6 +51,7 @@ GATES = [
     ("rules name only real tools", "_check_rules.py", [], ROOT, 120),
     ("skills name only real tools", "_check_skills.py", [], ROOT, 120),
     ("setup doc matches real servers", "_check_setup_doc.py", [], ROOT, 120),
+    ("no published file names a machine", "_check_portable_repo.py", [], ROOT, 300),
     ("the gate table, the doc list and the prose counts agree",
      "_check_gate_inventory.py", [], ROOT, 120),
     ("the registry matches what each server defines, and is sorted",

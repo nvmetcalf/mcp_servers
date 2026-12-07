@@ -24,22 +24,27 @@ If you skip the venv on purpose, **pin the absolute interpreter path** in the
 server block. A bare `python` resolves through `PATH`, so with two interpreters
 the client launches one that has no `mcp` in it and every server dies on import.
 
-## 2. Relocate the absolute paths
+## 2. Render the paths for this checkout
 
-The registration block stores absolute paths, so a fresh clone points every
-server at the machine that generated it.
+The documented block in `mcp_setup.txt` holds entry points **relative to the repo
+root**, so it is identical on every machine and names none of them. A client needs
+absolute paths to launch a server, so they are rendered into the per-machine
+artifacts -- `cline_mcp_settings.json` and `.roo/mcp.json` -- which are generated
+and **not tracked**. A fresh clone has neither yet, which is why every server
+reports "failed to start" before this step.
 
 ```bash
-python _relocate.py          # discover the claimed root, rewrite it, regenerate
+python _relocate.py          # normalise the doc, then regenerate both artifacts
 python _relocate.py --check  # report drift, write nothing
 ```
 
-It discovers the *current* claimed root from the block's own entry points, so it
-is idempotent and works however many times the repo has moved.
+It is idempotent: the doc is portable by construction, and the artifacts are
+re-rendered from it rather than rewritten in place, so there is no "claimed root"
+to track however many times the repo has moved.
 
 It will report `HAND-EDIT` for `cline_mcp_settings_open-webui.json`. That file
-spells the same drive as a WSL mount (`/mnt/Public/...`), which cannot be derived
-from a drive letter. That is expected, not a failure — edit it by hand if you use
+spells the same directory as a WSL mount (`/mnt/...`), which cannot be derived from
+a Windows path. That is expected, not a failure — edit it by hand if you use
 Open WebUI.
 
 ## 3. Generate, then actually install

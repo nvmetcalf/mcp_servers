@@ -118,7 +118,7 @@ server name tell you what kind of answer to expect:
 - Use `editor` for diffs, insertions, and new files instead of echoing content
   through a shell.
 - After changing code, verify it by running it with `run_commands`. The single
-  entry point for these servers is `python _verify_all.py`, which runs twenty-seven
+  entry point for these servers is `python _verify_all.py`, which runs twenty-eight
   gates over eighteen servers. `_check_gate_inventory.py` keeps the GATES table,
   the documented gate list, and every gate count spelled out in the prose in
   step, so a stale count fails a gate instead of drifting into a corpus note that
@@ -212,8 +212,8 @@ Everything disposable lives in `_scratch/`. Nothing outside it is disposable.
   `_scratch/` (ignored at `.gitignore:13`) have no git recovery path at all.
 - Nor is there a second copy anywhere. There is no editor local history to
   fall back on -- the default VS Code store, `%APPDATA%\Code\User\History`,
-  does not exist on this machine -- and the workspace lives on an SMB share
-  (`\\blackwall\Public` mapped to `Z:`), where a delete never reaches the
+  does not exist on this machine -- and the workspace may live on an SMB share
+  (a `\\server\share` mapped to a drive letter), where a delete never reaches the
   client Recycle Bin, which `os.remove` bypasses even on a local disk.
 - This file claimed "this project has no git repo" until 2026-12-06, and it
   was wrong in the specific way that matters: a reader repeats a rules file to
@@ -301,7 +301,7 @@ Everything disposable lives in `_scratch/`. Nothing outside it is disposable.
 
       "imaging-archives": {
         "command": "python",
-        "args": ["Z:/Projects/mcp_servers/imaging_archives.py"],
+        "args": ["<absolute path of this checkout>/imaging_archives.py"],
         "disabled": false,
         "alwaysAllow": [],
         "env": {"MCP_ENABLE_IMAGING_ARCHIVES": "1"}

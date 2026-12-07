@@ -9,6 +9,12 @@ gate that compares the two. A server added to the doc and not to the settings fi
 invisible until someone restarts Cline and wonders why its tools never appear; the
 server is registered in the project, the client was simply never told.
 
+Portability is part of that contract, not a side concern. The doc holds entry points
+RELATIVE to the repo root, because the doc is what every clone copies; this script
+renders the absolute path for THIS checkout into the artifact, which is per-machine
+and deliberately not tracked. A drive letter or UNC share in the doc is one person's
+machine published to every reader, and on the next clone it launches nothing.
+
 Two shapes are accepted, per section 4 of the doc: all servers, or the same list with
 imaging-archives left out while the archive vaults do not exist. Both are legitimate
 and the gate says which one it saw. Anything else -- a hand-edited command, a path
@@ -22,6 +28,7 @@ code that reads them, and neither is any of a log file's business.
 import io
 import json
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -38,6 +45,33 @@ OPTIONAL_SERVER = "imaging-archives"
 # with it. Both live here so this file, archive_gate.py and the docs cannot drift
 # into describing three different opt-ins.
 ENABLE_ENV = "MCP_ENABLE_IMAGING_ARCHIVES"
+
+# The documented block is copied verbatim into every clone, so it must not name a
+# machine. Entry points live here RELATIVE to the repo root; a client needs an
+# absolute path to launch a server, so expand_entry_points() renders one for THIS
+# checkout into the per-machine artifact. A drive letter, a UNC share or a leading
+# slash in this block is one person's path shipped to everyone who reads the doc --
+# and the first thing a fresh clone does is discover every server points at a
+# directory that does not exist on its own machine.
+MACHINE_LOCAL = re.compile(r"^(?:[A-Za-z]:[\\/]|[\\/]{2}|[\\/])")
+
+
+def is_machine_local(path) -> bool:
+    """Does this entry point name a particular machine rather than the repo?"""
+    text = str(path).strip()
+    return bool(MACHINE_LOCAL.match(text)) or os.path.isabs(text)
+
+
+def expand_entry_points(servers, root):
+    """Absolute entry points for a client, rendered from the doc's relative ones."""
+    out = json.loads(json.dumps(servers))
+    base = str(root).replace("\\", "/").rstrip("/")
+    for entry in out.values():
+        args = (entry or {}).get("args") or []
+        if args and not is_machine_local(args[0]):
+            args[0] = base + "/" + str(args[0]).replace("\\", "/").lstrip("/")
+            entry["args"] = args
+    return out
 
 
 def archives_problems(where, entry):
@@ -219,7 +253,7 @@ def selftest() -> str:
            '  "mcpServers": {\n'
            '    "alpha-tools": {\n'
            '      "command": "python",\n'
-           '      "args": ["Z:/p/alpha_tools.py"],\n'
+           '      "args": ["alpha_tools.py"],\n'
            '      "disabled": false,\n'
            '      "env": {"API_KEY": "hunter2hunter2", "BLANK": ""}\n'
            "    }\n"
@@ -235,7 +269,7 @@ def selftest() -> str:
         raise AssertionError("reported differences for identical configs: %r" % same)
 
     moved = json.loads(json.dumps(want))
-    moved["alpha-tools"]["args"] = ["Z:/p/elsewhere.py"]
+    moved["alpha-tools"]["args"] = ["elsewhere.py"]
     kinds = [k for k, _d in compare(want, moved)]
     if kinds != ["alpha-tools.args"]:
         raise AssertionError("a changed args path went unnoticed: %r" % kinds)
@@ -305,12 +339,40 @@ def selftest() -> str:
     if compare(doc_servers, file_servers):
         raise AssertionError("a legitimate opt-in was reported as drift: %r"
                              % compare(doc_servers, file_servers))
+
+    # Portability. The doc is copied into every clone, so an absolute entry point
+    # there is one machine's path published to everyone, and a relative one must
+    # expand to the checkout doing the rendering rather than be written out as the
+    # client-incomprehensible literal the doc holds.
+    for label, bad in (("drive letter", "Z:/p/alpha_tools.py"),
+                       ("UNC share", "\\\\server\\share\\alpha_tools.py"),
+                       ("leading slash", "/srv/p/alpha_tools.py")):
+        if not is_machine_local(bad):
+            raise AssertionError("an absolute entry point read as portable: %s"
+                                 % label)
+    if is_machine_local("alpha_tools.py"):
+        raise AssertionError("a relative entry point read as machine-local")
+    expanded = expand_entry_points(want, "C:/srv/checkout")
+    if expanded["alpha-tools"]["args"] != ["C:/srv/checkout/alpha_tools.py"]:
+        raise AssertionError("a relative entry point did not expand: %r"
+                             % expanded["alpha-tools"]["args"])
+    # Expanding must not be a way to rewrite a path that is already absolute.
+    already = expand_entry_points({"alpha-tools": {"args": ["C:/x/a.py"]}},
+                                  "C:/srv/checkout")
+    if already["alpha-tools"]["args"] != ["C:/x/a.py"]:
+        raise AssertionError("expand rewrote an absolute path it must leave alone")
+    # The expanded doc must compare clean against a file rendered the same way, or
+    # every machine would read drift in its own generated artifact.
+    if compare(expanded, json.loads(json.dumps(expanded))):
+        raise AssertionError("an expanded doc disagreed with its own rendering")
     return ("parsed the documented block; caught a moved path, a removed server, an "
             "invented server and an emptied env variable; kept the planted secret "
             "out of its own output; caught an archive entry with no disabled key, "
             "one switched off while carrying the opt-in, and one enabled with "
             "nothing recording the choice, while accepting both the safe default "
-            "and a recorded opt-in as drift-free")
+            "and a recorded opt-in as drift-free; flagged a drive-letter, UNC and "
+            "absolute entry point in the doc, and expanded a relative one to the "
+            "rendering root")
 
 
 def main() -> int:
@@ -338,6 +400,20 @@ def main() -> int:
     for name in sorted(set(want) - declared):
         gate.fail("%s's documented block names %s, which no server list defines"
                   % (DOC, name))
+
+    # Portability of the source of truth. This block is copied verbatim into every
+    # clone, so an absolute entry point here is one person's machine published to
+    # everyone -- and on the next clone it points at a directory that is not there,
+    # which a client reports as "server failed to start" and never as "wrong path".
+    for name in sorted(want):
+        args = (want[name] or {}).get("args") or []
+        if args and is_machine_local(args[0]):
+            gate.fail(
+                "%s: %s declares %r, an absolute entry point. The documented block "
+                "names a machine that way and ships it to every clone. Use the path "
+                "relative to the repo root; this script renders the absolute path "
+                "for THIS checkout into %s"
+                % (gl.rel(doc_path), name, args[0], OUT))
 
     # The documented block is the block every reader copies, so it must show the
     # safe default. A machine that wants the archives opts in on its own file with
@@ -370,7 +446,10 @@ def main() -> int:
         gate.abort("refusing to write a server set that is neither full nor "
                    "no-archives")
 
-    for name, entry in sorted(want.items()):
+    # Rendered for THIS checkout. The doc holds relative entry points; both the
+    # existence check below and the artifact a client launches from need absolute.
+    want_abs = expand_entry_points(want, ROOT)
+    for name, entry in sorted(want_abs.items()):
         args = (entry or {}).get("args") or []
         if not args:
             gate.fail("%s: %s declares no script path" % (gl.rel(doc_path), name))
@@ -384,7 +463,7 @@ def main() -> int:
         gate.note("%d env variable(s) are declared with an empty value: %s"
                   % (len(blank), ", ".join("%s/%s" % pair for pair in blank)))
 
-    payload = json.dumps({"mcpServers": want}, indent=2) + "\n"
+    payload = json.dumps({"mcpServers": want_abs}, indent=2) + "\n"
 
     if not check_only:
         with io.open(out_path, "w", encoding="utf-8", newline="\r\n") as handle:
@@ -394,8 +473,18 @@ def main() -> int:
         return gate.emit()
 
     if not os.path.isfile(out_path):
-        gate.abort("%s does not exist; run python _generate_settings.py to create it"
-                   % OUT)
+        # The artifact is per-machine and deliberately not tracked: it carries this
+        # checkout's absolute paths, which is exactly what must never be committed.
+        # A fresh clone therefore legitimately has no artifact, and nothing can be
+        # stale against nothing. The portable doc above is what a new machine
+        # copies, and it has already been checked for validity and shape.
+        gate.summary("%s is absent on this machine, which is expected: it is a "
+                     "per-machine artifact and is not tracked. The documented "
+                     "block is portable, valid and complete (%d servers, shape=%s, "
+                     "archives=%s); run python _generate_settings.py to render it "
+                     "for this checkout"
+                     % (OUT, len(want_abs), shape, archives_mode(want_abs)))
+        return gate.emit()
     try:
         have = servers_of(gl.load_json(out_path), OUT)
     except (AssertionError, ValueError) as exc:
@@ -407,7 +496,7 @@ def main() -> int:
                   "about which one is in use"
                   % (OUT, shape_of(have), len(have), shape))
 
-    problems = compare(want, have)
+    problems = compare(want_abs, have)
     for what, detail in problems[:40]:
         gate.fail("%s: %s" % (what, detail))
     if len(problems) > 40:

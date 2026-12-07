@@ -271,7 +271,9 @@ def _probe_path_containment():
     """
     from content_safety import check_path_containment
 
-    root = r"z:\Projects\mcp_servers\rag_store"
+    import _workspace
+
+    root = _workspace.join("rag_store")
     raw = check_path_containment(root, "../../Windows/win.ini")
     body = json.loads(raw) if isinstance(raw, str) else raw
     if body.get("status") != "OK":

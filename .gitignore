@@ -53,6 +53,15 @@ local_shards/
 # accidental `git add .`.
 rag_config_local_only.json
 
+# Per-machine MCP registration artifacts. They hold THIS checkout's absolute
+# paths, which is precisely what must never be published: an absolute path in a
+# tracked file is one person's directory shipped to every clone, where it launches
+# nothing and the client calls that "server failed to start". Render them with
+# python _relocate.py, or with _generate_settings.py then _generate_roo_mcp.py.
+cline_mcp_settings.json
+cline_mcp_settings_open-webui.json
+.roo/mcp.json
+
 # Editors / OS
 .vscode/
 .idea/

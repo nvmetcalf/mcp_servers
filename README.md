@@ -109,13 +109,13 @@ policy_guard.py              guardrail *enforcement* layer: a hash-chained,
                              a boundary.
 rag_config.json                configuration for rag-tools (models, corpus roots, chunking, sharing, memory shards, offline queue)
 mcp_setup.txt                  the authoritative server-registration block + setup prose
-cline_mcp_settings.json        generated from mcp_setup.txt — an artifact, not the live config
+cline_mcp_settings.json        generated from mcp_setup.txt — per-machine artifact, not tracked, and not the live config
 master_tool_registry.json      generated from live tools/list handshakes
 _generate_settings.py          renders mcp_setup.txt -> cline_mcp_settings.json
 _generate_roo_mcp.py           renders .roo/mcp.json from cline_mcp_settings.json
 _generate_registry.py          launches each server, completes tools/list, writes the registry
 _generate_readme_tools.py      renders the tool tables below from the registry
-_relocate.py                   repoints the absolute paths at this checkout
+_relocate.py                   renders this checkout's absolute paths from the portable doc
 _verify_all.py                 runs the validation gates and streams one honest report
 _check_*.py                    the individual gates; each is standalone and runnable
 clinerules.txt                 rules for an agent working *on* this repo (Cline)
@@ -673,19 +673,35 @@ guessed as UTC.
 
 ## Point the config at your checkout
 
-The registration block stores **absolute paths**, because that is what an MCP
-client needs. The committed copy points at the checkout these files were
-generated in, so after cloning anywhere else, run:
+The documented block in `mcp_setup.txt` stores entry points **relative to the repo
+root**, so the file every clone copies never names a machine. An MCP client still
+needs absolute paths to launch a server, so those are rendered into per-machine
+artifacts that are generated and **not committed**:
+
+| File | Holds | Tracked |
+| --- | --- | --- |
+| the block in `mcp_setup.txt` | entry points relative to the repo root | yes — portable |
+| `cline_mcp_settings.json` | absolute paths for *your* checkout | no |
+| `.roo/mcp.json` | the same list, for Roo Code | no |
+| `cline_mcp_settings_open-webui.json` | the same, spelled as a WSL mount | no |
+
+A fresh clone therefore has no artifacts yet, and every server reports "failed to
+start" until you render them:
 
 ```bash
 python _relocate.py
 ```
 
-It rewrites the repo path inside `mcp_setup.txt` and `rag_config.json` to the
-directory containing `_relocate.py`, regenerates `cline_mcp_settings.json`, and
-prints what changed. It only replaces a path *segment*, never a bare filename,
-so the rewrite cannot rename `cline_mcp_settings.json` itself. Run it again
-after a `git pull` if the block comes back with someone else's paths.
+It normalises the documented block back to relative entry points if anything put an
+absolute path in it, regenerates both artifacts for the directory containing
+`_relocate.py`, and prints what changed. It is idempotent. It does not touch
+`rag_config.json`, whose own paths are relative to the config file by default. Run
+it again after a `git pull` that changed the block.
+
+Why the split at all: an absolute path in a tracked file is a locator. It publishes
+one person's directory to every reader, and on their machine it launches nothing —
+which a client reports as a server that failed to start, never as a path that does
+not exist. `_check_portable_repo.py` keeps it that way.
 
 ## Register the servers with your agent
 
@@ -729,7 +745,8 @@ python _generate_roo_mcp.py           # -> .roo/mcp.json (18 servers)
 python _generate_roo_mcp.py --check   # exits non-zero on drift
 ```
 
-Roo accepts it project-scoped in `.roo/mcp.json` (already provided here) or
+Roo accepts it project-scoped in `.roo/mcp.json` (rendered here by the command
+above, and not committed, because it holds your checkout's absolute paths) or
 globally via **MCP Servers → Edit Global MCP**. The generator drops the
 per-server `timeout` key, because not every Roo version honours it and carrying
 it over would let you believe a 420-second budget was applied when it was not.
@@ -1422,7 +1439,7 @@ python _verify_all.py --only rules   # one gate, matched by label or script name
 `_verify_all.py` streams `_scratch/_verify_report.txt` and ends with a trailer:
 
 ```
-[RUN COMPLETE] pid=... gates=27 passed=27 failed=0 missing=0 verdict=PASS
+[RUN COMPLETE] pid=... gates=28 passed=28 failed=0 missing=0 verdict=PASS
 ```
 
 **Read the trailer.** A report with no `[RUN COMPLETE]` line was *interrupted* —
@@ -2971,12 +2988,17 @@ them.
 `master_tool_registry.json`, and the tool tables above are all rendered from a
 source of truth. Edit the source and regenerate:
 
-| Artifact | Source | Regenerate |
-| --- | --- | --- |
-| `cline_mcp_settings.json` | the block in `mcp_setup.txt` | `python _generate_settings.py` |
-| `.roo/mcp.json` | `cline_mcp_settings.json` | `python _generate_roo_mcp.py` |
-| `master_tool_registry.json` | a live `tools/list` per server | `python _generate_registry.py` |
-| README tool tables | `master_tool_registry.json` | `python _generate_readme_tools.py` |
+| Artifact | Source | Tracked | Regenerate |
+| --- | --- | --- | --- |
+| `cline_mcp_settings.json` | the block in `mcp_setup.txt` | no — per-machine | `python _generate_settings.py` |
+| `.roo/mcp.json` | `cline_mcp_settings.json` | no — per-machine | `python _generate_roo_mcp.py` |
+| `master_tool_registry.json` | a live `tools/list` per server | yes | `python _generate_registry.py` |
+| README tool tables | `master_tool_registry.json` | yes | `python _generate_readme_tools.py` |
+
+The two settings artifacts are not tracked because they hold this checkout's
+absolute paths. A tracked file that names a machine is a locator: it publishes one
+person's directory, and on every other machine it launches nothing.
+`_check_portable_repo.py` fails the suite on one.
 
 Hand-editing an artifact is how a repo ends up with two contradictory answers.
 Each generator has a `--check` mode that goes red on drift. The registry and

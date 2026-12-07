@@ -246,7 +246,7 @@ that only asserts "is it a float" passes all of them.
   ```json
   "imaging-archives": {
     "command": "python",
-    "args": ["Z:/Projects/mcp_servers/imaging_archives.py"],
+    "args": ["<absolute path of this checkout>/imaging_archives.py"],
     "disabled": false,
     "alwaysAllow": [],
     "env": { "MCP_ENABLE_IMAGING_ARCHIVES": "1" }
@@ -285,6 +285,12 @@ that only asserts "is it a float" passes all of them.
   `master_tool_registry.json` and the README tool tables are all rendered from a
   source of truth. Edit the source, regenerate, and never hand-edit the output.
   Each generator has a `--check` mode that goes red on drift.
+- **A tracked file must not name a machine.** The three settings artifacts hold this
+  checkout's absolute paths, so they are per-machine and **not tracked**; the
+  tracked source (`mcp_setup.txt`) keeps its entry points relative to the repo
+  root, and `_generate_settings.py` expands them when it renders. An absolute path
+  in a tracked file publishes one person's directory and launches nothing on
+  anyone else's — `_check_portable_repo.py` fails the suite on one.
 - **`_scratch/` is the only disposable directory.** Probes, repros and generated
   reports go there — never the root, never `%TEMP%`. Derive generated paths from
   `_workspace.py`; a bare `os.path.abspath("name")` resolves against the *process*

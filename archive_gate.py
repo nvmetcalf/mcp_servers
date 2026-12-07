@@ -59,7 +59,7 @@ OPT_IN = (
     "\n"
     '    "imaging-archives": {\n'
     '      "command": "python",\n'
-    '      "args": ["Z:/Projects/mcp_servers/imaging_archives.py"],\n'
+    '      "args": ["<absolute path of this checkout>/imaging_archives.py"],\n'
     '      "disabled": false,\n'
     '      "alwaysAllow": [],\n'
     '      "env": {"' + ENV_VAR + '": "1"}\n'

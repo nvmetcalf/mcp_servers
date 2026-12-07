@@ -5,7 +5,7 @@ description: Run the 27-gate verification suite for these MCP servers and interp
 
 # Running the Verification Suite
 
-`python _verify_all.py` runs twenty-seven gates over eighteen servers. A full run takes
+`python _verify_all.py` runs twenty-eight gates over eighteen servers. A full run takes
 roughly ten minutes. `python _verify_all.py --only hygiene` runs the subset whose
 label or script matches that word, which is the fast loop when you are iterating on
 one gate.
@@ -18,11 +18,11 @@ the single most common cause of a mysterious partial run, and it is also why a
 `Start-Process` launch that you then follow with any other command can come back
 with a zero-byte output file.
 
-Launch detached instead:
+Launch detached instead, from the repo root:
 
 ```powershell
 Start-Process -FilePath python -ArgumentList '_verify_all.py' `
-  -WorkingDirectory 'Z:\Projects\mcp_servers' -WindowStyle Hidden `
+  -WorkingDirectory (Get-Location).Path -WindowStyle Hidden `
   -RedirectStandardOutput '_scratch\va.txt' -RedirectStandardError '_scratch\va_err.txt'
 ```
 
@@ -31,9 +31,9 @@ Then wait with one long `Start-Sleep` and read `_scratch/_verify_report.txt`.
 ## Read the trailer, it is the whole verdict
 
 ```
-[RUN STARTED] pid=... gates=27
+[RUN STARTED] pid=... gates=28
 [PASS] ... one line per gate
-[RUN COMPLETE] pid=... gates=27 passed=18 failed=0 missing=9 verdict=FAIL
+[RUN COMPLETE] pid=... gates=28 passed=18 failed=0 missing=9 verdict=FAIL
 ```
 
 Decision rule:

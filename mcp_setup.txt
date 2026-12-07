@@ -140,11 +140,17 @@ or add the env block by hand. The value is what the server reads:
 
     "imaging-archives": {
       "command": "python",
-      "args": ["Z:/Projects/mcp_servers/imaging_archives.py"],
+      "args": ["imaging_archives.py"],
       "disabled": false,
       "alwaysAllow": [],
       "env": {"MCP_ENABLE_IMAGING_ARCHIVES": "1"}
     }
+
+Entry points are written relative to the repo root in this document because the
+document is identical on every machine. The generator expands them to the absolute
+path of THIS checkout when it writes cline_mcp_settings.json, and a hand-edit of
+that file has to use the absolute path too -- a client resolves "args" against its
+own working directory, not against the repository.
 
 Use "xnat" or "loni" instead of "1" to enable only one archive. Then copy the
 generated file to the live path above and reload the client -- the env block is read
@@ -183,14 +189,21 @@ string use forward slashes or double backslashes:
 
     "command": "C:/Users/<you>/AppData/Local/Python/pythoncore-3.15-64/python.exe"
 
-The script paths in "args" stay absolute either way.
+The script paths in "args" are relative to the repo root in this block, and the
+generator expands them into absolute paths for this checkout when it writes
+cline_mcp_settings.json. That split is the whole point: the block is copied into
+every clone, so it must not name a machine, while the artifact is what one client
+launches from, so it must. The artifact is per-machine and is NOT tracked --
+committing it would publish one person's directory to every reader, and on their
+machine it launches nothing. Run python _relocate.py after a clone to render both
+artifacts for your checkout.
 
 {
   "mcpServers": {
     "research-tools": {
       "command": "python",
       "args": [
-        "Z:/Projects/mcp_servers/research_tools.py"
+        "research_tools.py"
       ],
       "disabled": false,
       "alwaysAllow": []
@@ -198,7 +211,7 @@ The script paths in "args" stay absolute either way.
     "latex-tools": {
       "command": "python",
       "args": [
-        "Z:/Projects/mcp_servers/latex_tools.py"
+        "latex_tools.py"
       ],
       "disabled": false,
       "alwaysAllow": []
@@ -206,7 +219,7 @@ The script paths in "args" stay absolute either way.
     "symbolic-math": {
       "command": "python",
       "args": [
-        "Z:/Projects/mcp_servers/symbolic_math.py"
+        "symbolic_math.py"
       ],
       "disabled": false,
       "alwaysAllow": []
@@ -214,7 +227,7 @@ The script paths in "args" stay absolute either way.
     "data-analysis": {
       "command": "python",
       "args": [
-        "Z:/Projects/mcp_servers/data_analysis.py"
+        "data_analysis.py"
       ],
       "disabled": false,
       "alwaysAllow": []
@@ -222,7 +235,7 @@ The script paths in "args" stay absolute either way.
     "spatial-math": {
       "command": "python",
       "args": [
-        "Z:/Projects/mcp_servers/spatial_math.py"
+        "spatial_math.py"
       ],
       "disabled": false,
       "alwaysAllow": []
@@ -230,7 +243,7 @@ The script paths in "args" stay absolute either way.
     "graphics-assets": {
       "command": "python",
       "args": [
-        "Z:/Projects/mcp_servers/graphics_assets.py"
+        "graphics_assets.py"
       ],
       "disabled": false,
       "alwaysAllow": []
@@ -238,7 +251,7 @@ The script paths in "args" stay absolute either way.
     "xr-tools": {
       "command": "python",
       "args": [
-        "Z:/Projects/mcp_servers/xr_tools.py"
+        "xr_tools.py"
       ],
       "disabled": false,
       "alwaysAllow": []
@@ -246,7 +259,7 @@ The script paths in "args" stay absolute either way.
     "neuroimaging": {
       "command": "python",
       "args": [
-        "Z:/Projects/mcp_servers/neuroimaging.py"
+        "neuroimaging.py"
       ],
       "disabled": false,
       "alwaysAllow": []
@@ -254,7 +267,7 @@ The script paths in "args" stay absolute either way.
     "imaging-archives": {
       "command": "python",
       "args": [
-        "Z:/Projects/mcp_servers/imaging_archives.py"
+        "imaging_archives.py"
       ],
       "disabled": true,
       "alwaysAllow": []
@@ -262,7 +275,7 @@ The script paths in "args" stay absolute either way.
     "environment": {
       "command": "python",
       "args": [
-        "Z:/Projects/mcp_servers/environment.py"
+        "environment.py"
       ],
       "disabled": false,
       "alwaysAllow": []
@@ -270,7 +283,7 @@ The script paths in "args" stay absolute either way.
     "verification": {
       "command": "python",
       "args": [
-        "Z:/Projects/mcp_servers/verification.py"
+        "verification.py"
       ],
       "disabled": false,
       "alwaysAllow": []
@@ -278,7 +291,7 @@ The script paths in "args" stay absolute either way.
     "code-insight": {
       "command": "python",
       "args": [
-        "Z:/Projects/mcp_servers/code_insight.py"
+        "code_insight.py"
       ],
       "disabled": false,
       "alwaysAllow": []
@@ -286,7 +299,7 @@ The script paths in "args" stay absolute either way.
     "structured-data": {
       "command": "python",
       "args": [
-        "Z:/Projects/mcp_servers/structured_data.py"
+        "structured_data.py"
       ],
       "disabled": false,
       "alwaysAllow": []
@@ -294,7 +307,7 @@ The script paths in "args" stay absolute either way.
     "paper-ingest": {
       "command": "python",
       "args": [
-        "Z:/Projects/mcp_servers/paper_ingest.py"
+        "paper_ingest.py"
       ],
       "disabled": false,
       "alwaysAllow": []
@@ -302,7 +315,7 @@ The script paths in "args" stay absolute either way.
     "math-bridge": {
       "command": "python",
       "args": [
-        "Z:/Projects/mcp_servers/math_bridge.py"
+        "math_bridge.py"
       ],
       "disabled": false,
       "alwaysAllow": []
@@ -310,7 +323,7 @@ The script paths in "args" stay absolute either way.
     "game-physics": {
       "command": "python",
       "args": [
-        "Z:/Projects/mcp_servers/game_physics.py"
+        "game_physics.py"
       ],
       "disabled": false,
       "alwaysAllow": []
@@ -318,7 +331,7 @@ The script paths in "args" stay absolute either way.
     "content-safety": {
       "command": "python",
       "args": [
-        "Z:/Projects/mcp_servers/content_safety.py"
+        "content_safety.py"
       ],
       "disabled": false,
       "alwaysAllow": []
@@ -326,7 +339,7 @@ The script paths in "args" stay absolute either way.
     "rag-tools": {
       "command": "python",
       "args": [
-        "Z:/Projects/mcp_servers/rag_tools.py"
+        "rag_tools.py"
       ],
       "disabled": false,
       "alwaysAllow": [],
@@ -505,7 +518,7 @@ table with the numbers.
 
 7. VERIFY THE INSTALL
 
-Run the one gate; it runs the twenty-seven checks below and prints a single summary:
+Run the one gate; it runs the twenty-eight checks below and prints a single summary:
 
     python _verify_all.py
 
@@ -517,13 +530,23 @@ a gate having failed, and the last gate line tells you where it stopped. Before
 streaming, an interrupted run left either nothing or the previous run's report, and
 both read as a failure.
 
-The twenty-seven checks it wraps:
+The twenty-eight checks it wraps:
 
     python _check_rules.py       fails if clinerules.txt names a tool that is
                                  not registered
     python _check_setup_doc.py   fails if the mcpServers block in this file is
                                  invalid JSON, names a server that does not
                                  exist, or points at a script that is not there
+    python _check_portable_repo.py
+                                 fails if anything the repo publishes names a
+                                 machine: this checkout's directory, this account's
+                                 home or user name, this host, a named UNC share, or
+                                 a private IPv4 inside a shipped config. It reads
+                                 HEAD, because the claim is about what is published
+                                 -- a local rag_config.json holding this machine's
+                                 endpoints is a note, not a failure. The settings
+                                 artifacts that legitimately carry absolute paths are
+                                 per-machine and not tracked for exactly that reason
     python _check_gate_inventory.py
                                  fails if the GATES table in _verify_all.py, the
                                  list below, and the gate counts spelled out in
@@ -965,7 +988,7 @@ The twenty-seven checks it wraps:
                                    live servers; run it after any server edit,
                                    then re-run _check_rules.py
 
-CURRENT STATE OF THE SUITE, STATED HONESTLY. All twenty-seven gate scripts are present
+CURRENT STATE OF THE SUITE, STATED HONESTLY. All twenty-eight gate scripts are present
 and run. Five of them -- _pin_test.py, _cap_test.py, _stream_test.py,
 _check_paper_math.py and _smoke_run.py -- were absent for most of this project's life
 and were written from the requirement each description states, not recovered, so what
