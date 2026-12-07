@@ -68,7 +68,11 @@ write.
 - Changing chunk size, prefixes, pooling, the model, or the
   `remote_endpoints.embed` host invalidates every vector. `FINGERPRINT_MISMATCH`
   then blocks every read, including `rag_search_keyword`, until `rag_rebuild_index`
-  has run. Rebuild once, after the config is final, not after each edit.
+  has run. Rebuild once, after the config is final, not after each edit. That
+  refusal is the default and the only alternative is a rebuild, not a search of the
+  stale store: `models.on_fingerprint_mismatch: "reindex"` makes the first read that
+  notices rebuild in place through the same code `rag_rebuild_index` runs, and any
+  other value — including a typo — means `error`.
 - A `remote_endpoints` role takes an origin-only `base_url` — the code appends
   `/embedding`, `/v1/rerank` or `/v1/chat/completions` itself, so a pasted endpoint
   path becomes a doubled URL that 404s like a broken model rather than a broken URL.

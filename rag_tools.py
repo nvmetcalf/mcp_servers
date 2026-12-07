@@ -997,6 +997,60 @@ def local_db_path(cfg):
 
 
 # --------------------------------------------------------------------------
+# paths.max_store_bytes -- the ceiling on the local index, enforced
+# --------------------------------------------------------------------------
+
+def store_disk_bytes(cfg) -> int:
+    """Bytes the local index occupies on disk, or 0 when it has no store yet.
+
+    Measured from the files rather than from the rows, because the ceiling is a
+    promise about the DISK. SQLite's own page_count * page_size misses the -wal,
+    which is real bytes and can be larger than the database itself after a big
+    batch that has not been checkpointed -- exactly the moment a cap exists to
+    catch.
+    """
+    path, problem = local_db_path(cfg)
+    if problem or not path:
+        return 0
+    total = 0
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            total += os.path.getsize(path + suffix)
+        except OSError:
+            continue
+    return total
+
+
+def store_budget(cfg) -> dict:
+    """The paths.max_store_bytes ceiling against what the index occupies now.
+
+    0 or unset means unlimited, which is the documented default and costs three
+    stat calls and nothing else. A value that is not a number is read as
+    unlimited rather than as zero: a typo in a ceiling must not silently become
+    "refuse to index anything", which is a store that looks broken for reasons
+    nobody can find.
+    """
+    raw = (cfg.get("paths", {}) or {}).get("max_store_bytes")
+    try:
+        limit = int(raw or 0)
+    except (TypeError, ValueError):
+        limit = 0
+    used = store_disk_bytes(cfg)
+    unlimited = limit <= 0
+    return {
+        "limit_bytes": limit,
+        "used_bytes": used,
+        "remaining_bytes": 0 if unlimited else max(0, limit - used),
+        "unlimited": unlimited,
+        "exceeded": (not unlimited) and used >= limit,
+        "fraction_used": (round(used / float(limit), 4) if limit > 0 else None),
+        "non_numeric_config": isinstance(raw, str) and bool(str(raw).strip())
+                              and limit == 0,
+    }
+
+
+
+# --------------------------------------------------------------------------
 # GGUF metadata, read without loading the model
 # --------------------------------------------------------------------------
 
@@ -1270,6 +1324,25 @@ CREATE VIRTUAL TABLE IF NOT EXISTS chunk_fts USING fts5(
     visibility UNINDEXED,
     tokenize = 'unicode61 remove_diacritics 2'
 );
+
+-- Every answer this machine's generator produced, recorded as a hash and nothing
+-- else. There is deliberately NO text column: security.never_store_raw_model_output
+-- promises the raw output is never persisted, so the ledger keeps only what is
+-- needed to RECOGNISE it if someone tries to feed it back in as source text.
+--
+-- This is a new table rather than a new column, and that distinction is why no
+-- ensure_* function accompanies it. _SCHEMA is a run of CREATE TABLE IF NOT EXISTS,
+-- so a column added to it silently does nothing on a store that already exists and
+-- every INSERT naming it then fails on exactly the one upgraded machine -- see
+-- ensure_content_type_columns. A whole new table is created on both paths.
+CREATE TABLE IF NOT EXISTS generated_output (
+    sha256    TEXT PRIMARY KEY,
+    ts        TEXT NOT NULL,
+    endpoint  TEXT NOT NULL DEFAULT '',
+    model     TEXT NOT NULL DEFAULT '',
+    query_sha TEXT NOT NULL DEFAULT '',
+    chars     INTEGER NOT NULL DEFAULT 0
+);
 """
 
 
@@ -1411,6 +1484,159 @@ def meta_set(conn, key: str, value) -> None:
                  "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                  (key, str(value)))
     conn.commit()
+
+
+# --------------------------------------------------------------------------
+# security.never_store_raw_model_output -- barring generated text from re-entry
+# --------------------------------------------------------------------------
+#
+# What this key promises, stated precisely, because the plain reading is
+# impossible: the purpose of the store is to persist model output in the form of
+# embedding vectors, and vectors ARE model output. A literal "never store any"
+# would delete the index.
+#
+# The enforceable reading is about PROVENANCE. A generated answer is model output
+# presented as an assertion. If it can be indexed as a document or a note, the next
+# retrieval returns it with a source id and a standing, and the generator cites it
+# as evidence for the same claim it was invented from. That loop gets more
+# confident every time it runs, and nothing in the retrieved payload tells it apart
+# from a passage someone actually wrote.
+#
+# So: the raw answer text is never persisted -- the ledger holds a sha256 and
+# metadata, no text column -- and any write whose body is byte-identical to a
+# recorded answer is refused. That closes the loop and keeps the promise in its
+# strictest form for the one artifact that matters.
+
+def never_store_raw_model_output(cfg) -> bool:
+    """Whether generated answers are barred from being indexed as source.
+
+    Defaults to True when the key is absent. A guard that defaults to off is a
+    guard that silently turns itself off on every config written before it
+    existed, which is the opposite of what a security key is for.
+    """
+    sec = cfg.get("security", {}) or {}
+    return sec.get("never_store_raw_model_output", True) is not False
+
+
+def record_generated_output(cfg, conn, text, endpoint: str, model: str,
+                            query: str) -> dict:
+    """Hash one generated answer into the ledger. Stores the hash, never the text.
+
+    Returns a dict rather than a refusal: losing the ledger must not turn a
+    successful answer into a failed tool call. What it must not do is fail
+    silently, so the reason comes back and rag_answer carries it in its own output.
+    """
+    if not never_store_raw_model_output(cfg):
+        return {"recorded": False,
+                "reason": "security.never_store_raw_model_output is false, so "
+                          "generated answers are not tracked"}
+    body = str(text or "")
+    if not body.strip():
+        return {"recorded": False, "reason": "the answer was empty"}
+    digest = hashlib.sha256(body.encode("utf-8", "replace")).hexdigest()
+    try:
+        conn.execute(
+            "INSERT INTO generated_output(sha256, ts, endpoint, model, query_sha,"
+            " chars) VALUES(?,?,?,?,?,?) ON CONFLICT(sha256) DO NOTHING",
+            (digest, _now(), _clean(endpoint, 300), _clean(model, 200),
+             _sha16(str(query or "")), len(body)))
+        conn.commit()
+    except sqlite3.Error as exc:
+        return {"recorded": False,
+                "reason": "the generated-output ledger could not be written: %s"
+                          % _clean(exc, 200)}
+    return {"recorded": True, "sha256_16": digest[:16], "chars": len(body),
+            "stored_text": False}
+
+
+def generated_output_refusal(cfg, conn, text) -> str:
+    """A refusal when `text` is byte-identical to a recorded generated answer.
+
+    Exact hash, not similarity. A fuzzy match here would refuse a hand-written note
+    that legitimately paraphrases an answer its author read, and the guard would
+    spend its time blocking the very behaviour a shared corpus exists to enable.
+    Byte-identity is the one claim here that needs no judgement.
+
+    Bodies under 32 characters are not compared. A generated "Yes." and a written
+    "Yes." are the same bytes and are not the same problem; below that length a
+    match is far more likely to be an accident than a laundering.
+    """
+    if not never_store_raw_model_output(cfg):
+        return ""
+    body = str(text or "")
+    if len(body.strip()) < 32:
+        return ""
+    digest = hashlib.sha256(body.encode("utf-8", "replace")).hexdigest()
+    try:
+        row = conn.execute(
+            "SELECT ts, endpoint, model, chars FROM generated_output"
+            " WHERE sha256 = ?", (digest,)).fetchone()
+    except sqlite3.Error:
+        # Failing open is a deliberate hole and a small one: it only opens when the
+        # ledger cannot be read, which means the store is already unhealthy and
+        # every other write is failing beside it. Refusing every publish over that
+        # would turn a provenance check into a new way to take the corpus down.
+        return ""
+    if not row:
+        return ""
+    return (
+        "MODEL_OUTPUT_NOT_INDEXABLE: this text is byte-identical to a generated "
+        "answer this machine recorded (%d characters, produced %s by endpoint %r"
+        "%s). security.never_store_raw_model_output is true, so model output is "
+        "not accepted as corpus content. Indexing it would hand it back to the "
+        "next query as a sourced passage and let the generator cite its own "
+        "invention as evidence. If the claim is real, index the source it came "
+        "from. If generated prose is meant to be stored here, set "
+        "security.never_store_raw_model_output false and say why in the note."
+        % (row["chars"], row["ts"] or "at an unknown time",
+           row["endpoint"] or "?",
+           "" if not row["model"] else ", model %r" % row["model"]))
+
+
+def _json_or_none(value):
+    """Parse a meta-table JSON blob, or pass through None / a non-JSON string.
+
+    meta stores strings, and several of them hold JSON. Returning the raw text
+    would make a tool payload carry a string where a reader expects an object, so
+    the decode happens once, here, and a value that will not decode is reported
+    rather than dropped -- a corrupt marker is itself information.
+    """
+    if value is None:
+        return None
+    try:
+        return json.loads(value)
+    except (TypeError, ValueError):
+        return {"unparseable": _clean(value, 200)}
+
+
+def _generated_output_summary(conn) -> dict:
+    """What the generated-output ledger holds. Counts only -- never the answers."""
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(chars), 0) AS chars,"
+            " MAX(ts) AS last_ts FROM generated_output").fetchone()
+    except sqlite3.Error as exc:
+        return {"available": False, "reason": _clean(exc, 160)}
+    return {"available": True, "answers_recorded": row["n"],
+            "total_answer_chars": row["chars"], "last_answer_ts": row["last_ts"],
+            "raw_answer_text_stored": False}
+
+
+def generated_output_body_refusal(cfg, conn, record: dict) -> str:
+    """Refusal if any prose-bearing field of `record` is a recorded answer.
+
+    Checks the fields separately rather than the serialised record, because the
+    ledger holds the answer as it was emitted. Hashing the JSON line would miss it
+    the moment the caller wrapped it in a question, a title or a tag list -- which
+    is exactly the trivial transformation a laundering would perform.
+    """
+    if not never_store_raw_model_output(cfg):
+        return ""
+    for field in ("text", "answer", "summary", "note"):
+        hit = generated_output_refusal(cfg, conn, record.get(field))
+        if hit:
+            return "%s (matched record field %r)" % (hit, field)
+    return ""
 
 
 def last_sync_stamp(conn, default=None):
@@ -4620,6 +4846,14 @@ def publish_memory(cfg, conn, record: dict, mem_id: str):
     refusal, _scan = phi_guard_check(cfg, record, "this memory shard")
     if refusal:
         return None, refusal
+    # The same reasoning as the PHI check above, and the same reason it has to be
+    # here rather than in append_entry: a memory shard is written whole, under its
+    # own name, and never passes through the log's chokepoint. A memory is also the
+    # artifact most likely to be written by an agent summarising a session it just
+    # watched -- which is precisely when a generated answer gets filed as knowledge.
+    generated = generated_output_body_refusal(cfg, conn, record)
+    if generated:
+        return None, generated
     limit = int(collab(cfg).get("max_memory_bytes") or 0)
     if limit and len(line) > limit:
         return None, ("MEMORY_TOO_LARGE: one idea must fit in %d bytes and this "
@@ -4684,17 +4918,100 @@ def publish_memory(cfg, conn, record: dict, mem_id: str):
 
 
 
-def media_part(mime: str, data_url: str):
+def media_url_refusal(cfg, url) -> str:
+    """A refusal when handing `url` to the model server would fetch something it
+    should not reach, or something that cannot be judged at all.
+
+    WHY THIS IS A REAL SURFACE AND NOT A HYPOTHETICAL ONE. The indexer never fetches
+    media itself: media_data_url reads a local staged file and hands over a data:
+    URL, so the bytes travel inside the request rather than being pulled. But the
+    field it fills is llama.cpp's image_url.url, and llama.cpp DOES dereference an
+    http URL there -- it performs the fetch itself, on this host, from a process
+    that otherwise has no reason to reach anything beyond loopback. So the invariant
+    that makes this flag's warning true is "only a data: URL ever reaches that
+    field", and an invariant that nothing enforces is one that eventually breaks.
+
+    Refused always, whatever the flag says:
+      * any scheme that is not data: or http(s) -- file:, ftp:, gopher:, a bare
+        path. Only http(s) can be judged for reachability, and a scheme the server
+        could read off the local disk is not a media reference at all.
+      * an http(s) URL whose host resolves to anything non-public while
+        multimodal.allow_private_media_urls is false. That is the SSRF the key
+        documents: 127.0.0.1:9200, 169.254.169.254, an RFC1918 panel that was never
+        authenticated because nobody expected it to be addressed from outside.
+
+    What the flag permits, and only that: an http(s) URL to a private address, on a
+    machine whose operator said so in writing. It is honoured completely rather
+    than quietly overridden for the metadata range, because a flag that is
+    sometimes ignored is a flag nobody can reason about.
+    """
+    text = str(url or "")
+    if not text:
+        return "media url is empty"
+    if text.startswith("data:"):
+        return ""
+    parts = urllib.parse.urlsplit(text)
+    scheme = (parts.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return ("media url scheme %r is not accepted. Only a data: URL -- bytes "
+                "already read from the local staged store -- or an http(s) URL can "
+                "be embedded; anything else would have the embedding server read "
+                "somewhere it was never asked to." % scheme)
+    if _bool_arg((cfg.get("multimodal", {}) or {})
+                 .get("allow_private_media_urls"), False):
+        return ""
+    # Reused rather than rewritten. _host_is_public already carries the reasoning
+    # that is easy to get wrong here: 100.64.0.0/10 is carrier-grade NAT and is NOT
+    # covered by ipaddress.is_private, and an IPv4-mapped IPv6 literal must be
+    # judged on the mapped v4 address or ::ffff:127.0.0.1 walks straight through.
+    #
+    # Imported lazily, as content_safety already is elsewhere in this module, and
+    # a failure to import it refuses rather than admits. A guard that raises on a
+    # broken dependency and one that returns "" on it are not the same bug: the
+    # second one is a hole that looks like a pass.
+    try:
+        import content_safety
+    except ImportError as exc:
+        return ("MEDIA_URL_BLOCKED: the address classifier could not be loaded "
+                "(%s), so this url cannot be judged for reachability. Refusing "
+                "it rather than assuming it is public." % _clean(exc, 120))
+    ok, detail = content_safety._host_is_public(parts.hostname or "")
+    if ok is True:
+        return ""
+    return ("MEDIA_URL_BLOCKED: %s. multimodal.allow_private_media_urls is false, "
+            "so the embedding server is not permitted to fetch media from a "
+            "loopback, link-local or private-network address -- which is where the "
+            "cloud metadata service and internal admin panels live. Set it true "
+            "only on a machine whose operator accepts that anyone able to submit "
+            "content to the indexer can then make it issue requests inside the "
+            "network. (%s)" % (_clean(text, 120), detail))
+
+
+def media_part(cfg, mime: str, data_url: str):
     """The content-part dict for one media file, or (None, error).
 
     Images and audio are spelled differently by the one working payload: an image
     is image_url with a url, audio is input_audio with bare base64 plus a format.
     Getting this wrong does not error -- it embeds the text alone and stores a
     vector that looks like it came from the file.
+
+    cfg is a parameter and not a convenience. This is the one function that puts a
+    value into the field llama.cpp dereferences, so it is the only place the
+    private-URL rule can actually be enforced; a check anywhere upstream could be
+    bypassed by the next caller.
     """
     if mime.startswith("image/"):
+        blocked = media_url_refusal(cfg, data_url)
+        if blocked:
+            return None, blocked
         return {"type": "image_url", "image_url": {"url": data_url}}, None
     if mime.startswith("audio/"):
+        # Audio never carries a URL at all -- the shape is bare base64 plus a
+        # format token -- so the same rule is applied to whatever arrives, and a
+        # URL-shaped value here means a caller confused the two spellings.
+        blocked = media_url_refusal(cfg, data_url)
+        if blocked:
+            return None, blocked
         marker = ";base64,"
         if marker not in data_url:
             return None, "audio data url is not base64"
@@ -4751,7 +5068,7 @@ def index_media_entry(cfg, conn, row, summary):
                                   "source_id": row["source_id"],
                                   "reason": url_error})
         return
-    part, part_error = media_part(mime, data_url)
+    part, part_error = media_part(cfg, mime, data_url)
     if part_error:
         summary["failed"].append({"entry_id": row["entry_id"],
                                   "source_id": row["source_id"],
@@ -5107,7 +5424,7 @@ def index_pending(cfg, conn, limit: int = 0):
         "ORDER BY applied" + (" LIMIT %d" % int(limit) if limit else "")).fetchall()
     summary = {"entries": 0, "indexed": 0, "chunks": 0, "media_indexed": 0,
                "failed": [], "below_floor": [], "awaiting_files": [],
-               "notes": []}
+               "capacity_stopped": None, "notes": []}
     chunking = cfg.get("chunking", {}) or {}
     floor = int(chunking.get("drop_shorter_than_tokens") or 0)
     if not rows:
@@ -5118,7 +5435,37 @@ def index_pending(cfg, conn, limit: int = 0):
         summary["failed"].append({"entry_id": None, "pending": len(rows),
                                   "reason": "model unavailable: %s" % problem})
         return summary
-    for row in rows:
+    budget = store_budget(cfg)
+    for position, row in enumerate(rows):
+        if not budget["unlimited"]:
+            # Re-measured per entry, not once per run. The whole point of the
+            # ceiling is to stop a run that would fill the disk MID-run; a limit
+            # read once at the top would let a thousand-entry batch sail straight
+            # past it. Three stat calls per entry is nothing beside an embedding
+            # round trip, and when no limit is configured this block never runs at
+            # all, so the default costs exactly one store_budget call for the run.
+            budget = store_budget(cfg)
+            if budget["exceeded"]:
+                # Nothing was deleted and nothing was marked failed. The entries
+                # this stopped short of have no rows in chunk, so the next
+                # index_pending picks them up on its own -- the cap throttles
+                # growth, it does not lose work.
+                summary["capacity_stopped"] = {
+                    "entries_left_pending": len(rows) - position,
+                    "limit_bytes": budget["limit_bytes"],
+                    "used_bytes": budget["used_bytes"],
+                    "reason": (
+                        "paths.max_store_bytes is %d and the local index has "
+                        "reached %d bytes, so indexing stopped here rather than "
+                        "filling the disk mid-run. %d entr%s left pending and will "
+                        "be indexed once space is freed -- rag_remove_source drops "
+                        "a source's chunks, and rag_rebuild_index rewrites them "
+                        "from the log. Raise or zero the limit to stop throttling "
+                        "instead."
+                        % (budget["limit_bytes"], budget["used_bytes"],
+                           len(rows) - position,
+                           "y is" if len(rows) - position == 1 else "ies are"))}
+                break
         if str(row["uri"] or "").startswith("media://"):
             # A media entry is one file, one vector, no chunking: there is no text
             # to split, and chunking the label would produce N identical vectors
@@ -5232,6 +5579,14 @@ def publish_and_index(cfg, conn, record: dict):
     so exactly one code path turns a record into chunks. A bug that only shows up
     on somebody else's machine is the bug this ordering prevents.
     """
+    # Before append_entry, so a refused body cannot reach the outbox either -- the
+    # same ordering argument the PHI guard makes. A queued record is delivered to
+    # every contributor on the next sync, so a laundered answer that queues
+    # successfully is the exact outcome this prevents, and it would look like a
+    # successful write in the meantime.
+    refusal = generated_output_body_refusal(cfg, conn, record)
+    if refusal:
+        return None, refusal
     path, problem = append_entry(cfg, record)
     if problem:
         return None, problem
@@ -5879,6 +6234,58 @@ def _close(conn) -> None:
                   % (type(exc).__name__, exc), file=sys.stderr)
 
 
+_REINDEX_IN_FLIGHT = threading.local()
+
+
+def fingerprint_mismatch_mode(cfg):
+    """(mode, warning) for models.on_fingerprint_mismatch.
+
+    Two values are implemented: "error", which refuses to search a mismatched
+    store, and "reindex", which rebuilds it in place on the first read that
+    notices. Anything else falls back to "error" WITH a warning naming what was
+    found, because the commonest way to get "reindex" wrong is to type most of it,
+    and a typo in a key whose whole job is to choose between two behaviours must
+    not resolve silently toward the destructive one.
+    """
+    raw = (cfg.get("models", {}) or {}).get("on_fingerprint_mismatch")
+    mode = str(raw or "error").strip().lower()
+    if mode in ("", "error"):
+        return "error", ""
+    if mode == "reindex":
+        return "reindex", ""
+    return "error", (
+        "models.on_fingerprint_mismatch is %r, which is not one of the values "
+        "this server implements ('error', 'reindex'). Falling back to 'error': a "
+        "value nobody recognises must never be read as the mode that re-embeds "
+        "the whole corpus." % _clean(str(raw), 60))
+
+
+def rebuild_store(cfg, conn, material, limit: int = 0):
+    """Drop every chunk and re-embed the live log under `material`.
+
+    (summary, None) or (None, error). Extracted from rag_rebuild_index so the
+    automatic path that models.on_fingerprint_mismatch = "reindex" takes is the
+    SAME code the operator runs by hand. Two rebuild implementations is how one
+    of them ends up not clearing chunk_fts, and a stale FTS row keeps answering
+    keyword searches after the vectors it described were deleted.
+    """
+    rows = conn.execute(
+        "SELECT entry_id FROM entry WHERE removed = 0 AND op IN ('put_doc',"
+        "'put_note','put_mem') ORDER BY applied" +
+        (" LIMIT %d" % int(limit) if limit else "")).fetchall()
+    if not rows:
+        return None, ("the index holds no live entries. Run rag_sync_shared to "
+                      "pull the shared log in first, or rag_index_paths.")
+    conn.execute("DELETE FROM chunk_fts")
+    conn.execute("DELETE FROM chunk")
+    conn.commit()
+    reset_vector_cache()
+    meta_set(conn, "fingerprint", json.dumps(material))
+    summary = index_pending(cfg, conn)
+    summary["entries_rebuilt"] = len(rows)
+    return summary, None
+
+
 def _check_fingerprint(cfg, conn):
     """(current, None) or (None, error_json) when the store was built under other
     settings.
@@ -5886,6 +6293,13 @@ def _check_fingerprint(cfg, conn):
     Querying vectors that came from other prefixes, another chunk size or a
     different model returns a ranked list that is quietly worse. That is why this
     is an error and not a warning.
+
+    models.on_fingerprint_mismatch = "reindex" replaces the refusal with an
+    in-place rebuild, and that is a real behaviour rather than a softer error:
+    the read that triggered it pays for re-embedding the corpus, and the fact is
+    written to meta so rag_report_store can say when it happened, how many chunks
+    moved and what changed. It is NOT silent -- a rebuild that nobody can find
+    afterwards is indistinguishable from the corruption it was meant to fix.
     """
     current, problem = fingerprint(cfg)
     if problem:
@@ -5896,12 +6310,43 @@ def _check_fingerprint(cfg, conn):
         meta_set(conn, "fingerprint", json.dumps(current))
         return current, None
     if stored.get("fingerprint") != current["fingerprint"] and count:
+        mode, _warn = fingerprint_mismatch_mode(cfg)
+        changed = fingerprint_diff(stored, current)
+        if mode == "reindex" and not getattr(_REINDEX_IN_FLIGHT, "active", False):
+            # The guard is not theoretical. rebuild_store -> index_pending ->
+            # embed -> ... any read reached from inside a rebuild would find the
+            # store half-written and mismatched, and without this it would start a
+            # second rebuild from within the first.
+            _REINDEX_IN_FLIGHT.active = True
+            try:
+                summary, rebuild_error = rebuild_store(cfg, conn, current)
+            finally:
+                _REINDEX_IN_FLIGHT.active = False
+            if rebuild_error:
+                return None, _err(
+                    "FINGERPRINT_MISMATCH",
+                    "the store was embedded under different settings and "
+                    "models.on_fingerprint_mismatch is 'reindex', but the "
+                    "automatic rebuild could not run: %s" % rebuild_error,
+                    changed=changed,
+                    stored_fingerprint=stored.get("fingerprint"),
+                    current_fingerprint=current["fingerprint"],
+                    tried_to_reindex=True,
+                    next="rag_validate_config, then rag_rebuild_index by hand")
+            meta_set(conn, "last_auto_reindex", json.dumps({
+                "ts": _now(), "changed": changed,
+                "from": stored.get("fingerprint"),
+                "to": current["fingerprint"],
+                "entries_rebuilt": summary.get("entries_rebuilt"),
+                "chunks": summary.get("chunks"),
+                "failed": len(summary.get("failed") or [])}))
+            return current, None
         return None, _err(
             "FINGERPRINT_MISMATCH",
             "the store was embedded under different settings, so these vectors "
             "are not comparable to the ones this config would produce. Run "
             "rag_rebuild_index.",
-            changed=fingerprint_diff(stored, current),
+            changed=changed,
             stored_fingerprint=stored.get("fingerprint"),
             current_fingerprint=current["fingerprint"])
     if count == 0:
@@ -5979,10 +6424,16 @@ def probe_multimodal(cfg):
         # could keep reporting image_support:true while the indexer used a
         # different shape and embedded nothing -- the probe passing is not evidence
         # about the indexer unless they make the same call.
-        return embed_media(cfg, [
-            {"type": "text", "text": text},
-            {"type": "image_url", "image_url": {"url": data_url}},
-        ])
+        #
+        # The part now comes from media_part for the same reason. It used to build
+        # the image_url dict inline, which made this the second place in the file
+        # that wrote the field llama.cpp dereferences -- so multimodal
+        # .allow_private_media_urls could be enforced on one path and silently
+        # absent on the other. One builder, one guard.
+        part, part_error = media_part(cfg, "image/png", data_url)
+        if part_error:
+            return None, 0, part_error
+        return embed_media(cfg, [{"type": "text", "text": text}, part])
 
     first, first_tokens, failure = embed_image(_tiny_png_data_url(1))
     if failure:
@@ -6292,6 +6743,49 @@ def rag_validate_config() -> str:
                         "JSONL. It is the SQLite index that must not live there, "
                         "and it does not (%s)."
                         % (shared_root(cfg), shared_detail, local))
+    # --------------------------------------------------------------------
+    # The four keys that used to be documentation only. Each is read by code
+    # now, so what belongs here is the case the code cannot handle on its own:
+    # a value it does not implement, or a setting that has already taken
+    # effect. An operator who set one of these and gets no output about it
+    # believes they hold a guarantee, which is the exact failure these keys
+    # were written to fix -- and a silent fallback to the safe branch would
+    # recreate it.
+    # --------------------------------------------------------------------
+    mm_mode, mm_warn = fingerprint_mismatch_mode(cfg)
+    if mm_warn:
+        warnings.append(mm_warn)
+    budget = store_budget(cfg)
+    if budget["non_numeric_config"]:
+        warnings.append(
+            "paths.max_store_bytes is %r, which is not a number, so it is read as "
+            "0 (unlimited). A ceiling nobody can parse must not silently become "
+            "\"refuse to index anything\", because that presents as a broken "
+            "server rather than as a typo in a config line."
+            % _clean(str((cfg.get("paths", {}) or {})
+                         .get("max_store_bytes")), 40))
+    elif budget["exceeded"]:
+        warnings.append(
+            "paths.max_store_bytes=%d has already been reached: the local index "
+            "occupies %d bytes. The next index_pending stops early and reports "
+            "capacity_stopped, leaving entries pending. Free space with "
+            "rag_remove_source, or raise the limit."
+            % (budget["limit_bytes"], budget["used_bytes"]))
+    if not never_store_raw_model_output(cfg):
+        warnings.append(
+            "security.never_store_raw_model_output is false. Generated answers "
+            "are no longer hashed into the ledger and nothing refuses one being "
+            "indexed as a document or note, so a model's own output can come back "
+            "from retrieval as a sourced passage and be cited as evidence for the "
+            "claim it was invented from.")
+    if _bool_arg((cfg.get("multimodal", {}) or {})
+                 .get("allow_private_media_urls"), False):
+        warnings.append(
+            "multimodal.allow_private_media_urls is true: the embedding server is "
+            "permitted to fetch image_url values that point at loopback, link-local "
+            "or private-space addresses. Anyone able to submit content to the "
+            "indexer can then make this machine issue requests inside the network, "
+            "including the cloud metadata service at 169.254.169.254.")
     roots = read_roots(cfg)
     for root_entry in roots:
         if root_entry["problem"]:
@@ -6365,7 +6859,50 @@ def rag_validate_config() -> str:
         "port_in_use": port_open(host, active_port(cfg, "embed")),
         "ports": {role: port_state(cfg, role) for role in PORT_ROLES},
         "port_management": pm,
-        "fingerprint": material, "prefixes": prefix_templates(cfg)})
+        "fingerprint": material, "prefixes": prefix_templates(cfg),
+        # Each of these four used to be a note in rag_config.json describing a
+        # guarantee no code implemented. They are reported as what the running
+        # server will actually do, so "enforced" here means a probe could
+        # demonstrate it rather than that a comment claims it.
+        "enforcement": {
+            "paths.max_store_bytes": {
+                "enforced_by": "rag_tools.py::store_budget and index_pending",
+                "limit_bytes": budget["limit_bytes"],
+                "used_bytes": budget["used_bytes"],
+                "unlimited": budget["unlimited"],
+                "behaviour": ("indexing stops and reports capacity_stopped"
+                              if not budget["unlimited"]
+                              else "unlimited (0): no ceiling applied")},
+            "multimodal.allow_private_media_urls": {
+                "enforced_by": "rag_tools.py::media_url_refusal via media_part",
+                "allow_private": _bool_arg(
+                    (cfg.get("multimodal", {}) or {})
+                    .get("allow_private_media_urls"), False),
+                "behaviour": ("http(s) media urls to private addresses are "
+                              "allowed" if _bool_arg(
+                                  (cfg.get("multimodal", {}) or {})
+                                  .get("allow_private_media_urls"), False)
+                              else "only data: urls and public http(s) hosts")},
+            "security.never_store_raw_model_output": {
+                "enforced_by": "rag_tools.py::record_generated_output and "
+                               "generated_output_body_refusal",
+                "enabled": never_store_raw_model_output(cfg),
+                "behaviour": ("answers are hashed, and a write byte-identical to "
+                              "one is refused"
+                              if never_store_raw_model_output(cfg)
+                              else "off: generated text may be indexed")},
+            "models.on_fingerprint_mismatch": {
+                "enforced_by": "rag_tools.py::fingerprint_mismatch_mode and "
+                               "_check_fingerprint",
+                "mode": mm_mode,
+                "recognised": str((cfg.get("models", {}) or {})
+                                  .get("on_fingerprint_mismatch")
+                                  or "error").strip().lower() in ("", "error",
+                                                                  "reindex"),
+                "behaviour": ("rebuild the store in place on the first read that "
+                              "notices" if mm_mode == "reindex"
+                              else "refuse the read with FINGERPRINT_MISMATCH")},
+        }})
 
 
 @mcp.tool()
@@ -6443,6 +6980,11 @@ def rag_report_store() -> str:
             "sources": [dict(r) for r in sources[:50]],
             "stale_sources": stale,
             "fingerprint_problem": fp_problem,
+            "fingerprint_mismatch_mode": fingerprint_mismatch_mode(cfg)[0],
+            "store_budget": store_budget(cfg),
+            "last_auto_reindex": _json_or_none(
+                meta_get(conn, "last_auto_reindex")),
+            "generated_output_ledger": _generated_output_summary(conn),
             "last_index_utc": meta_get(conn, "last_index_utc"),
             "last_sync_utc": last_sync_stamp(conn),
             "shard_scope": shard_scope_report(cfg, conn),
@@ -8053,6 +8595,26 @@ def answer_via_remote_generator(cfg, generator, query, max_tokens):
                     endpoint=base)
 
     notes = []
+    # Record the answer before returning it. The ledger stores a sha256 and never
+    # the text -- that is the whole of security.never_store_raw_model_output -- and
+    # without this write the flag has nothing to check against, so the loop it
+    # describes stays open no matter what it is set to.
+    ledger = {}
+    gconn, store_error = open_store(cfg)
+    if gconn is not None:
+        try:
+            ledger = record_generated_output(cfg, gconn, text, base,
+                                             payload["model"], query)
+        finally:
+            _close(gconn)
+    else:
+        ledger = {"recorded": False, "reason": _clean(store_error, 200)}
+    if not ledger.get("recorded"):
+        notes.append(
+            "generated-output ledger NOT updated: %s. Until it is, this answer is "
+            "unrecognisable as model output and can be indexed straight back into "
+            "the corpus, which is what that guard exists to stop."
+            % ledger.get("reason"))
     cited = bool(re.search(r"\[[^\]]{1,120}\s+chunk\s+\d+\]", text))
     if require_citations and not cited:
         notes.append(
@@ -8061,6 +8623,11 @@ def answer_via_remote_generator(cfg, generator, query, max_tokens):
             "unsupported rather than as an answer the setting approved.")
     notes.append("the retrieved passages were sent to %s as the prompt, so that "
                  "host saw corpus content" % base)
+    if not never_store_raw_model_output(cfg):
+        notes.append(
+            "security.never_store_raw_model_output is false, so nothing stops this "
+            "answer from being indexed back into the corpus and returned to a "
+            "later query as a sourced passage.")
     return _json({
         "ok": True,
         "query": _clean(query, 200),
@@ -8071,6 +8638,7 @@ def answer_via_remote_generator(cfg, generator, query, max_tokens):
         "citations_available": block_payload.get("citations", [])[:12],
         "answer_contains_citation": cited,
         "require_citations": require_citations,
+        "generated_output_ledger": ledger,
         "notes": notes,
     })
 
@@ -8635,23 +9203,12 @@ def rag_rebuild_index(limit: int = 0) -> str:
         material, problem = fingerprint(cfg)
         if problem:
             return _err("FINGERPRINT_UNAVAILABLE", problem)
-        rows = conn.execute(
-            "SELECT entry_id FROM entry WHERE removed = 0 AND op IN ('put_doc',"
-            "'put_note','put_mem') ORDER BY applied" +
-            (" LIMIT %d" % int(limit) if limit else "")).fetchall()
-        if not rows:
-            return _err("NOTHING_TO_REBUILD",
-                        "the index holds no live entries. Run rag_sync_shared to "
-                        "pull the shared log in first, or rag_index_paths.")
-        conn.execute("DELETE FROM chunk_fts")
-        conn.execute("DELETE FROM chunk")
-        conn.commit()
-        reset_vector_cache()
-        meta_set(conn, "fingerprint", json.dumps(material))
-        summary = index_pending(cfg, conn)
+        summary, rebuild_error = rebuild_store(cfg, conn, material, limit=limit)
+        if rebuild_error:
+            return _err("NOTHING_TO_REBUILD", rebuild_error)
         return _json({"ok": not summary["failed"], "me": me,
                       "fingerprint": material["fingerprint"],
-                      "pooling": material["pooling"], "entries": len(rows),
+                      "pooling": material["pooling"],
                       **summary,
                       "next": "run rag_evaluate_retrieval; a rebuild can improve "
                               "or worsen recall and only the labelled set says "

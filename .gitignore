@@ -47,6 +47,12 @@ llama-server.exe
 # Per-machine paths that are not portable.
 local_shards/
 
+# A machine's own config variant, holding real endpoints and absolute paths.
+# rag_config.json is the only config that ships; this one is what a single
+# machine runs with, and it is the file most likely to reach a remote by an
+# accidental `git add .`.
+rag_config_local_only.json
+
 # Editors / OS
 .vscode/
 .idea/

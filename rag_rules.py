@@ -444,16 +444,22 @@ RULES = [
     },
     {
         "id": "fingerprint-gates-the-store",
-        "statement": ("Searching a store whose vectors came from different model "
-                      "settings is a hard error, not a quietly worse ranking."),
+        "statement": ("A store whose vectors came from different model settings is "
+                      "never searched as it stands: by default the read is refused, "
+                      "and the only alternative the config offers is a rebuild that "
+                      "completes before the answer is given."),
         "why": ("Two vector spaces in one index return a confident, plausible, "
                 "wrong ranking with no error at all. Pointing a model at a remote "
                 "endpoint changes that identity, so it is in the fingerprint."),
         "scope": "rag-tools search",
         "enforcement": "code",
-        "enforced_by": "rag_tools.py::fingerprint and its callers",
+        "enforced_by": "rag_tools.py::fingerprint, ::fingerprint_mismatch_mode, "
+                       "::_check_fingerprint and their callers",
         "refusal_marker": "FINGERPRINT_MISMATCH",
-        "refusal_channel": "error code in the JSON a search returns on a mismatch",
+        "refusal_channel": "error code in the JSON a search returns on a mismatch; "
+                           "under models.on_fingerprint_mismatch='reindex' the same "
+                           "code is what comes back when the automatic rebuild "
+                           "itself could not run",
         "marker_source": "rag_tools.py",
         "probe": _probe_fingerprint_distinguishes,
         "also_checked_by": "_check_remote_models.py",
@@ -461,7 +467,16 @@ RULES = [
                    "differ. Two builds of the same weights at the same dimension "
                    "fingerprint the same and are compatible, and a remote endpoint "
                    "that lies about its model name is believed, because there is "
-                   "nothing local to compare it against."),
+                   "nothing local to compare it against. The response to a mismatch "
+                   "is configurable and the default is the refusal: "
+                   "models.on_fingerprint_mismatch='reindex' swaps it for an "
+                   "in-place rebuild through the code rag_rebuild_index runs, on the "
+                   "first read that notices, so that read pays for re-embedding the "
+                   "corpus and the fact is recorded in meta as last_auto_reindex for "
+                   "rag_report_store to show. An unrecognised value means 'error', "
+                   "never 'reindex', and a rebuild that fails still returns "
+                   "FINGERPRINT_MISMATCH rather than answering from the stale "
+                   "store -- which is the invariant that holds in both modes."),
     },
     {
         "id": "paths-stay-inside-their-root",

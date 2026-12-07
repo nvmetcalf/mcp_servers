@@ -476,6 +476,15 @@ FINGERPRINT_MISMATCH blocks rag_search_keyword too, even though keyword
 search never uses a vector -- the store declines to answer while it knows its
 own numbers are stale, which is the safe behaviour but looks like a bug.
 
+That refusal is the default, and the only alternative is a rebuild rather than
+a search of the stale store. models.on_fingerprint_mismatch = "reindex" makes
+the first read that notices rebuild the index in place, through the same code
+rag_rebuild_index runs: that read waits for the whole corpus to re-embed, and
+what changed is recorded so rag_report_store can show it afterwards. Any other
+value, including a typo, means "error", and a rebuild that cannot run returns
+FINGERPRINT_MISMATCH anyway. Rebuild by hand after config edits anyway -- the
+automatic path is a safety net, not a workflow.
+
 The retrieval defaults are measured, not guessed. rag_eval_queries.json holds 16
 labelled paraphrase queries, and rag_evaluate_retrieval scores them for recall@k,
 MRR and mean_distinct_sources. Without that file the tool reports NOT_CONFIGURED

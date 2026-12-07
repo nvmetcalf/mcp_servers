@@ -1,6 +1,5 @@
 {
   "_about": "Live configuration for the rag-tools MCP server. This file is hand-edited and never generated. Relative paths resolve against workspace_root below; ~ and %ENV_VAR% both expand.",
-
   "_how_to_switch_model": [
     "1. Add a profile under models.profiles with its path, dimension and prefixes.",
     "2. Set models.active to the new profile name.",
@@ -8,36 +7,23 @@
     "   store refuses to answer queries whose fingerprint differs from its own.",
     "Nothing else in this file has to change."
   ],
-
   "workspace": {
-    "_note": "Project-level layout, kept in this file alongside the RAG settings so there is ONE general config rather than a project config and a RAG config that can disagree. Read by _workspace.py, which is the only module that answers 'where does the scratch space go'. Relative entries resolve against project_root exactly as paths.workspace_root does.",
-    "project_root": "Z:\\Projects\\mcp_servers",
-    "_project_root_note": "Empty means the directory containing this file, derived from the module's own location and NEVER from the process working directory. Deliberately not hardcoded: an absolute path here is a second source of truth about where the repo lives, and when it disagrees with reality you get the exact bug that broke security.allow_roots -- Z: and \\\\blackwall\\Public\\... are one directory spelled two ways, and comparing the two spellings is what made every project file look like a symlink escape. Leave it empty unless the data genuinely lives elsewhere than the code.",
-    "scratch_dir": "_scratch",
-    "_scratch_note": "The deletion boundary. Every disposable file -- probe, repro, debug dump, captured stdout -- goes here, and nothing outside it is disposable. See clinerules.txt section 4A and _scratch/README.md. This exists as a config value so the location is declared once instead of being spelled as a literal in each script that writes one; two spellings is how _smoke_run.py came to write relative to CWD while _verify_all.py read relative to HERE and silently judged a stale artifact.",
-    "smoke_output": "_scratch/_smoke.txt",
-    "verify_report": "_scratch/_verify_report.txt",
-    "_generated_artifact_note": "Generated output lives under scratch_dir, not beside source. A root that accumulates 300 KB reports stops being a reliable answer to 'what is part of this project', and that ambiguity is what got load-bearing gate scripts deleted once.",
-    "gate_dirs": ["", "mcp_project_test"],
-    "_gate_dirs_note": "Directories searched for gate scripts when deciding what is load-bearing. A file named by _verify_all.py or mcp_project_test/run_all_gates.py is a gate whatever its filename suggests, so these are scanned for invocation-as-string, not just for imports."
+    "_note": "Layout is owned by _workspace.py and is NOT configurable. The keys that used to sit here (project_root, scratch_dir, smoke_output, verify_report, gate_dirs) were read by nothing: _workspace.py derives the root from its own __file__ and hardcodes _scratch, so editing them changed no behaviour while the notes claimed they were read. They were removed rather than wired, because a configurable scratch directory moves the deletion boundary that clinerules 4A depends on.",
+    "_scratch_note": "The deletion boundary. Every disposable file -- probe, repro, debug dump, captured stdout -- goes here, and nothing outside it is disposable. See clinerules.txt section 4A and _scratch/README.md. This exists as a config value so the location is declared once instead of being spelled as a literal in each script that writes one; two spellings is how _smoke_run.py came to write relative to CWD while _verify_all.py read relative to HERE and silently judged a stale artifact."
   },
-
   "paths": {
-    "_note": "Everything the server writes lives under store_dir. Repoint store_dir to move the whole RAG footprint to another disk in one edit.",
+    "_note": "These are the names the server writes and where the media, log and eval files live, all resolved against workspace_root below. The local SQLite index is NOT one of them: it is collaboration.local_index_dir plus paths.database. An earlier version of this note said everything the server writes lives under paths.store_dir and told the reader to repoint that key to move the footprint. Nothing ever read store_dir, so the instruction did nothing, and the CLI summary it was explaining printed a database path that has never existed. The key is gone rather than wired.",
     "workspace_root": "",
     "_workspace_root_note": "Empty means the directory containing this file. Set an absolute path to keep the config in the repo while the data lives elsewhere.",
-    "store_dir": "rag_store",
     "database": "rag.sqlite3",
     "log_dir": "rag_store/logs",
     "media_dir": "rag_store/media",
     "_media_dir_note": "Where --media-path points, so local image files can be referenced by URL instead of base64. Only used if multimodal is enabled.",
-    "tmp_dir": "",
     "evaluate_queries": "rag_eval_queries.json",
     "_evaluate_note": "Labelled query/expected-chunk set for rag_evaluate_retrieval. Missing file makes that tool report NOT_CONFIGURED rather than inventing a score.",
     "max_store_bytes": 0,
-    "_max_store_note": "0 means unlimited. Above the limit, indexing stops with an error rather than filling the disk mid-run."
+    "_max_store_note": "0 means unlimited. Above the limit index_pending stops before the next entry and reports capacity_stopped with how many entries it left pending; those entries are untouched, so they resume on the next run once space is freed -- the cap throttles growth rather than losing work. Measured against the database file plus its -wal and -shm, because that is what occupies the disk and the WAL is real bytes. rag_validate_config warns once the limit is already reached and when the value is not a number, and rag_report_store carries the live budget."
   },
-
   "llama_server": {
     "_note": "Where llama-server lives. The per-OS map exists because all three b12651 builds are in the folder; the right one is chosen from the running platform, so one config works on Windows, WSL and a Mac.",
     "binaries": {
@@ -69,7 +55,79 @@
     "extra_args": [],
     "_extra_args_note": "Escape hatch for any flag this file does not model, e.g. [\"--override-tensor\", \"...\"] or [\"-ctk\",\"q8_0\"]. Passed through verbatim, so a typo becomes a llama-server startup error rather than something silently ignored."
   },
-
+  "remote_endpoints": {
+    "_note": "Serve any role from another machine instead of launching llama-server locally. Three independent switches: embed, rerank, generator. When a role is enabled here, this process NEVER starts a local server for it, never applies device_policy to it and never claims a port for it -- it queries the endpoint over HTTP with a bearer token. Anything not listed stays local.",
+    "_why_this_is_the_stricter_path": "The alternative to a modelled remote option is editing llama_server.host to a LAN address, which puts an unauthenticated indexing endpoint on the network -- llama-server itself logs 'no API key is set and CORS allows all origins' on startup. So the remote path enforces more than the local one: https is required for any non-loopback host UNLESS that role sets allow_insecure_remote true, TLS verification is on unless turned off in writing, a credential embedded in the URL is refused rather than sent as basic auth, and the key is never returned by any tool, only reported as present. When a role does opt into cleartext, remote_report carries cleartext:true and rag_validate_config warns that the traffic is in the clear, so the decision stays visible after it has been made.",
+    "_how_to_point_at_a_remote_model": [
+      "1. base_url is an ORIGIN ONLY: scheme, host, port. Do NOT include the endpoint",
+      "   path. The code appends llama.cpp's own path per call -- /embedding for embed",
+      "   (the native path, NOT /v1/embeddings), /v1/rerank for rerank,",
+      "   /v1/chat/completions for generator -- so 'host:8081/v1/embeddings' would post",
+      "   to 'host:8081/v1/embeddings/embedding'. A recognised trailing endpoint path",
+      "   is stripped with a warning rather than doubled, and a proxy prefix such as",
+      "   'host/rag' is preserved.",
+      "2. Transport: https needs no extra flags. Plain http to a non-loopback host is",
+      "   REFUSED unless that role sets allow_insecure_remote true -- that is the",
+      "   supported way to run against a llama-server on a trusted LAN without TLS.",
+      "   Loopback http is always fine. There is no way to point a role at a public",
+      "   host over http, and verify_tls is unrelated: it only governs certificate",
+      "   checking once you are already on https.",
+      "3. Start llama-server with --api-key <secret> if the endpoint should be",
+      "   authenticated. With no key, off-loopback is an error unless",
+      "   allow_insecure_remote is true, which downgrades it to a warning -- and that",
+      "   warning is worth reading, because it means any host on the network can call",
+      "   the endpoint, not merely read what crosses it.",
+      "4. Set enabled true, base_url, and api_key or api_key_file. The latter is",
+      "   preferred because this file is edited by hand and pasted into issues.",
+      "5. For embed, also set dimension and model. The store cannot stat a remote GGUF,",
+      "   so those two fields ARE the model's identity in the fingerprint. model must",
+      "   be a name the endpoint accepts: llama.cpp answers to the served alias, which",
+      "   is normally the bare file stem (embeddinggemma-2-Q8_0), not the full",
+      "   /mnt/.../*.gguf path that GET /v1/models happens to report.",
+      "6. Run rag_validate_config, then rag_rebuild_index. Switching where vectors come",
+      "   from changes the fingerprint, and the store refuses to search a mismatched",
+      "   one rather than returning a plausible, worse ranking."
+    ],
+    "_security": "The endpoint receives your document text and your queries. Treat base_url as a disclosure decision, not a performance tuning knob. api_key_file is preferred over api_key because this file is edited by hand and pasted into issues. allow_insecure_remote trades the confidentiality of everything sent to that role for not having to run a certificate: on a network you control that is a defensible trade, on a shared or campus network it is not, and the rerank and generator roles send whole passages rather than short queries.",
+    "embed": {
+      "enabled": false,
+      "base_url": "",
+      "_base_url_note": "ORIGIN ONLY -- no /v1/embeddings. The code appends llama.cpp's native /embedding path itself, so the full URL here would be posted to /v1/embeddings/embedding. A pasted endpoint path is now stripped with a warning instead of failing as a 404.",
+      "allow_insecure_remote": false,
+      "_allow_insecure_note": "Set true only to run against a llama-server on a network you control that serves plain http. What that costs, in full: every document chunk sent for embedding is readable on the network path, and with no api_key set any host on that network can also CALL the endpoint, not merely watch it. rag_validate_config reports TRAFFIC IS IN THE CLEAR for the role while it is on. The flag is irrelevant to a loopback host, which is always allowed.",
+      "api_key": "",
+      "api_key_file": "",
+      "model": "",
+      "dimension": 768,
+      "pooling": "",
+      "verify_tls": true,
+      "request_timeout_seconds": 120,
+      "_pooling_note": "Empty uses models.profiles.<active>.pooling. It cannot be measured through an OpenAI-shaped endpoint, so if the remote server was started with a different --pooling than the profile declares, say so here: every pooling choice returns the same dimension and norm 1.0, so nothing in a response distinguishes them."
+    },
+    "rerank": {
+      "enabled": false,
+      "base_url": "",
+      "_base_url_note": "ORIGIN ONLY -- no /v1/rerank. The code appends /v1/rerank itself. This role hurts most when it is also cleartext: reranking sends WHOLE CANDIDATE PASSAGES to the host, not a short query, so more corpus text travels in the clear through here than through embed.",
+      "allow_insecure_remote": false,
+      "api_key": "",
+      "api_key_file": "",
+      "model": "",
+      "verify_tls": true,
+      "request_timeout_seconds": 60,
+      "_note": "Supersedes retrieval.rerank.endpoint, which still works but cannot carry a key. When enabled here the local reranker is never launched, so 640 MB of weights stay off this machine's VRAM."
+    },
+    "generator": {
+      "enabled": false,
+      "_disabled_reason": "Off by default, and blank, which is the correct resting state for a disabled role: enabled-plus-unreachable is worse than disabled, because a half-configured role makes the fingerprint uncomputable and that blocks every read, while a disabled one just falls back to local. The conversation model can read rag_build_context_block directly, so a second chat model would only re-summarise passages it already receives. Enable it for a consumer that cannot reason over passages itself (a script, a plain chat UI, a weak agent): set base_url to an ORIGIN with no path -- the code appends /v1/chat/completions itself -- add allow_insecure_remote true only for plain http, and read _note first, because a generator sends whole retrieved passages to that host.",
+      "base_url": "",
+      "api_key": "",
+      "api_key_file": "",
+      "model": "",
+      "verify_tls": true,
+      "request_timeout_seconds": 180,
+      "_note": "rag_answer posts to /v1/chat/completions here. This is the only way rag_answer can ever produce an answer: locally it reports GENERATOR_NOT_WIRED, because starting a second chat process was never wired up. require_citations still applies, and the retrieved passages are sent to this endpoint as the prompt -- so a third-party generator host sees your corpus content."
+    }
+  },
   "port_management": {
     "_note": "The configured ports below are a PREFERENCE, not a reservation. When the engine is not already running and its configured port cannot be bound -- an Ollama, a text-generation-webui, or a leftover llama-server from another project owns it -- the engine is launched on the first bindable port in its range and that port is used for every request for the life of the process. rag_health_check and rag_validate_config both report configured_port alongside active_port, so a moved port is visible rather than inferred.",
     "_why_not_just_fail": "Failing on a busy port is honest but unhelpful, and the alternative used to be worse: reuse_existing trusted ANY daemon answering /props on the configured port. A foreign llama-server there returns unit vectors of a different model's space, so every stored score silently means something else and the index answers each query with a confident, plausible, wrong ranking and no error at all. The port is now claimed only by a daemon whose model_path matches models.active; anything else is refused or worked around by moving.",
@@ -78,13 +136,21 @@
     "scan_when_busy": true,
     "_scan_note": "true lets a launch move to a free port. false means a busy port is an error naming the port. A foreign model on the configured port is refused either way; only whether we then relocate depends on this.",
     "ranges": {
-      "embed": [8911, 8931],
-      "rerank": [8913, 8933],
-      "generator": [8912, 8932],
+      "embed": [
+        8911,
+        8931
+      ],
+      "rerank": [
+        8913,
+        8933
+      ],
+      "generator": [
+        8912,
+        8932
+      ],
       "_note": "Scanned in ascending order from the first value. Ranges may overlap because a role only ever claims a port when no other role in this process holds it, so the three engines cannot collide onto one port and have the reranker read the embedder's response as a relevance score."
     }
   },
-
   "device_policy": {
     "_note": "Chooses GPU or CPU for every llama-server this project launches, and which GPU. Rule: use the GPU with the most free VRAM if its free VRAM is at least min_free_multiplier times the COMBINED size of every model RAG will load (embedding + mmproj if multimodal.enabled + reranker if enabled + generator if enabled); otherwise run -ngl 0 --device none. The multiplier is the overhead allowance -- one copy of headroom for KV cache, compute buffers and the vision encoder, which is where a model that 'fits' actually spills.",
     "_why_not_the_backend_number": "llama-server's own --list-devices reports a memory BUDGET, not live free memory. On the development machine it reported 3614 MiB free on a GTX 1050 Ti that nvidia-smi said had 352 MiB free at the same instant -- a ~10x overstatement. So a live reading (nvidia-smi) wins, and a device with no live reading is only considered when nothing verifiable exists. Without that ordering the Intel iGPU here advertises 7462 MiB of shared system memory, outranks the real discrete card, and is far slower for inference.",
@@ -97,7 +163,6 @@
     "prefer_backend": "",
     "probe_timeout_seconds": 25
   },
-
   "runtime": {
     "_note": "Mapped onto llama-server flags. Names are llama.cpp's own where one exists. gpu_layers here is a DEFAULT that device_policy overrides on every launch; set device_policy.enabled=false to honour it verbatim.",
     "context_tokens": 8192,
@@ -115,18 +180,13 @@
     "_pooling_note": "auto uses the model's own pooling_type. VERIFIED on b12651: with the flag omitted the returned vector is bit-identical to --pooling mean, and differs from --pooling last (cosine 0.881658) and --pooling cls (0.745925). So auto == mean for this model. Pin a value here only to override the model's own metadata.",
     "_pooling_warning": "Every pooling setting returns dim=768 and norm=1.0, so nothing in the response distinguishes them. A wrong choice yields a plausible embedding space that is quietly worse, not an error. Because of that the fingerprint must record the RESOLVED pooling, not the string 'auto' -- otherwise switching to a model whose default differs would slip through unrecorded.",
     "_pooling_none_note": "--pooling none is rejected by the OpenAI endpoint: 'Pooling type none is not OAI compatible'. Only mean, cls, last and rank are usable via /v1/embeddings.",
-    "server_timeout_seconds": 3600,
-    "embedding_request_batch": 32,
-    "_batch_note": "Chunks per /embedding call during indexing. Batching matters a lot here because the server pipelines across slots; one request per chunk is the slowest possible way to do it.",
-    "cache_type_k": "",
-    "cache_type_v": ""
+    "server_timeout_seconds": 3600
   },
-
   "models": {
     "_note": "Named profiles. Switch models by changing active, then rebuild the index.",
     "active": "embeddinggemma-2",
     "on_fingerprint_mismatch": "error",
-    "_mismatch_note": "The fingerprint is sha256 over the model file plus the prefix templates plus pooling. 'error' is the only safe default; 'reindex' would silently re-embed everything on a typo.",
+    "_mismatch_note": "The fingerprint is sha256 over the model file plus the prefix templates plus pooling. Both values are implemented. 'error' refuses the read with FINGERPRINT_MISMATCH, and is also what any unrecognised value means -- a typo must never resolve toward the mode that re-embeds the corpus, and the unrecognised value is reported by rag_validate_config rather than swallowed. 'reindex' rebuilds the store in place through the same code rag_rebuild_index runs, on the first read that notices, and writes what changed and how much moved to meta as last_auto_reindex so rag_report_store can show it afterwards. An empty store adopts the new fingerprint without rebuilding. Choose 'reindex' only where a config edit is always deliberate: the read that triggers it pays for re-embedding everything.",
     "profiles": {
       "embeddinggemma-2": {
         "path": "sentence_transform_model/embeddinggemma-2-Q8_0.gguf",
@@ -134,7 +194,6 @@
         "dimension": 768,
         "max_input_tokens": 8192,
         "_context_warning": "The GGUF header says 262144 and Google says 8192. The header is the base Gemma-4 train length, not a usable embedding length. Trust 8192; encoding past the trained length degrades quality without erroring.",
-        "recommended_chunk_tokens": 384,
         "pooling": "mean",
         "expect_normalized": true,
         "supports_multimodal": true,
@@ -143,7 +202,6 @@
           "enabled": true,
           "query": "task: search result | query: {text}",
           "document": "title: {title} | context: {text}",
-          "default_document_title": "",
           "_critical": "The model's chat template only concatenates content and adds no task framing -- verified, and prefixed vs unprefixed text produced different vectors. Omitting these does not error, it just retrieves worse."
         }
       },
@@ -153,15 +211,17 @@
         "mmproj": "",
         "dimension": 1024,
         "max_input_tokens": 8192,
-        "recommended_chunk_tokens": 384,
         "pooling": "cls",
         "expect_normalized": false,
         "supports_multimodal": false,
-        "prefixes": { "enabled": false, "query": "{text}", "document": "{text}", "default_document_title": "" }
+        "prefixes": {
+          "enabled": false,
+          "query": "{text}",
+          "document": "{text}"
+        }
       }
     }
   },
-
   "generator": {
     "_note": "A generator is a SEPARATE llama-server process. Verified: with --embeddings the chat endpoint returns 'the current context does not support logits computation', and without it the same error appears even for plain text, because gemma-embedding2 is encoder-only. No flag on the embedding server will ever produce answers.",
     "enabled": false,
@@ -177,53 +237,60 @@
     "require_citations": true,
     "_reason": "Left blank deliberately. There is no chat GGUF in sentence_transform_model, and pointing this at the embedder would produce fluent nonsense attributed to retrieved sources. rag_answer reports GENERATOR_NOT_CONFIGURED until model is set."
   },
-
   "multimodal": {
     "_status": "PROVEN ON b12651. Media IS consumed, but through exactly one payload shape: POST /v1/embeddings with {\"input\": [{\"content\": [ {type: image_url | input_audio | text, ...} ]}]}. The parts must sit in an OBJECT under content, inside a one-element input list. Two-different-images control: cosine(image1,image2)=0.964429, cosine(audio1,audio2)=0.976153, n_tokens 85-88 with an image against 5-6 text only. Zero-shot text-to-image retrieval ranked correctly. Shapes that fail SILENTLY: /embedding with an images[] array accepts the request and drops the media. /v1/embeddings with parts as direct elements of input returns 400. --jinja makes no difference.",
     "enabled": true,
     "mmproj_override": "",
     "_mmproj_override_note": "Empty uses the active profile's mmproj. Set to '' explicitly to run text-only against a model that has a projector on disk.",
-    "mmproj_offload": true,
-    "mmproj_device": "",
     "image_min_tokens": 256,
     "image_max_tokens": 1024,
     "_image_tokens_note": "The server caps image_max_tokens at roughly half of ubatch and logs the reduction. Set ubatch_size first or this value is silently lowered.",
-    "mtmd_batch_max_tokens": 0,
     "allow_private_media_urls": false,
-    "_private_urls_warning": "Enabling lets the server fetch image_url values pointing at localhost or the LAN. Anyone who can submit content to the indexer can then make it issue requests inside your network.",
-    "verify_before_use": true,
+    "_private_urls_warning": "Enforced. media_part is the only function that fills the image_url.url field llama.cpp dereferences, so it is where the rule has to live: while this is false it accepts a data: URL or an http(s) host that resolves to a public address and refuses everything else, including the metadata service at 169.254.169.254, carrier-grade NAT, and an IPv4-mapped IPv6 loopback. Setting this true lets the embedding server fetch media pointing at localhost or the LAN, so anyone who can submit content to the indexer can make this machine issue requests inside your network. A non-http scheme (file:, gopher:, a bare path) stays refused whatever this says, because there is no reachability judgement to make about a scheme that reads the local disk. rag_validate_config warns while it is true.",
     "_verify_note": "rag_health_check measures image_support rather than trusting the modalities field. Three checks, because each catches a different lie. (1) TWO DIFFERENT images, everything else held constant, require cosine < 1.0. Never use cosine(text, text+image): it false-positives, since adding the <|image|> marker alone moves it to 0.921669 with no image present. (2) n_tokens for the media request must exceed the text-only count by a wide margin -- 85-88 against 5-6 on b12651. A 224px image reported at 6 tokens was dropped no matter what the API returned. (3) A text query must rank the matching image above a non-matching one, which separates 'consumed' from 'useful': a random per-image bias passes checks 1 and 2 and fails this. Current b12651 result: all three pass.",
-    "max_image_bytes": 8388608,
     "index_media": true,
     "_index_media_note": "Whether rag_index_paths and the sweep accept image and audio files. They are embedded through the one payload shape proven to reach the model (/v1/embeddings with parts inside an object under content), not through the /embedding images[] shape that accepts the request and silently drops the media. Set false to return UNSUPPORTED_TYPE for media again. This existed as false-by-omission before: the probe proved the model consumes images and audio, yet read_document refused every non-text file, so the capability was measured and then never wired to the indexer.",
     "media_max_bytes": 8388608,
     "_media_max_note": "Per-file cap for media, separate from security.max_file_bytes because that cap is tuned for text and a 4 MB text file is suspicious while a 4 MB photo is ordinary. A file over this cap is refused by name rather than truncated; a truncated image decodes to garbage or nothing and would embed as a plausible vector for content that is not the file.",
     "index_video": false,
     "_index_video_note": "Video stays refused by default, and the refusal is named rather than a silent skip. Two independent reasons, both true on this machine right now: the embedding model exposes text, image and audio modalities and no video modality, and ffmpeg is not on PATH, so there is no way to draw frames or an audio track out of a container to embed those instead. Enabling this without both fixed would mean indexing a video file's metadata and calling it a retrieval hit for its contents. The honest path is to extract audio or keyframes with ffmpeg and index those as the audio/image entries they are.",
-    "modalities": ["text", "image", "audio"]
-
+    "modalities": [
+      "text",
+      "image",
+      "audio"
+    ]
   },
-
   "chunking": {
     "strategy": "recursive",
     "unit": "token",
     "max_tokens": 384,
     "overlap_tokens": 64,
     "_overlap_note": "For prose. On code and tables it duplicates rows across chunks and inflates apparent relevance; set 0 for those.",
-    "respect_boundaries": ["paragraph", "sentence", "whitespace"],
+    "respect_boundaries": [
+      "paragraph",
+      "sentence",
+      "whitespace"
+    ],
     "drop_shorter_than_tokens": 8,
     "count_tokens_via": "server",
     "_counter_note": "'server' calls /tokenize against the model's real tokenizer. 'estimate' falls back to a chars/4 heuristic and is only for rag_chunk_text when the server is down -- it will silently mis-size chunks against max_input_tokens.",
-    "keep_source_anchor": true,
     "per_extension_overrides": {
-      ".py": { "overlap_tokens": 0, "respect_boundaries": ["class", "def", "paragraph"] },
-      ".md": { "overlap_tokens": 64 }
+      ".py": {
+        "overlap_tokens": 0,
+        "respect_boundaries": [
+          "class",
+          "def",
+          "paragraph"
+        ]
+      },
+      ".md": {
+        "overlap_tokens": 64
+      }
     }
   },
-
   "retrieval": {
     "top_k": 8,
-    "candidate_k": 40,
+    "candidate_k": 100,
     "hybrid": true,
     "_hybrid_note": "Vector search alone misses exact identifiers, error strings, function names and numbers -- what a code workspace actually searches for. FTS5 keyword hits merge with vectors by reciprocal rank fusion.",
     "rrf_k": 60,
@@ -233,7 +300,6 @@
     "max_top_k": 20,
     "_max_top_k_note": "Hard ceiling. Widening top_k past this manufactures hits out of noise instead of finding content that is not there.",
     "dedupe_overlap_window": true,
-    "expand_context_chunks": 1,
     "rerank": {
       "_note": "A cross-encoder rescores (query, passage) PAIRS, so it can rank a passage the vector stage buried. It is a SEPARATE llama-server process holding a separate model: the embedding daemon cannot do this, because --embeddings and rerank are different model weights, not different flags on one model.",
       "enabled": true,
@@ -263,18 +329,18 @@
       "_min_score_note": "0 keeps every hit and only reorders. A nonzero floor is tempting and dangerous here: qwen3-reranker is confidently wrong, returning 0.999 for a passage that merely shares vocabulary with the query, so a threshold tuned on that confidence does not mean what it looks like. Reorder first, judge later.",
       "score_key": "relevance_score",
       "extra_args": []
-    }
+    },
+    "_max_chunks_per_source_note": "How many chunks of one source hydrate keeps. Measured 2026-12-05 on the 16-query labelled set: recall held at 0.9375 the whole way while mean_distinct_sources rose 7.81 (off) -> 8.375 (cap 2) -> 10.0 (cap 1), MRR 0.8500 -> 0.8516, so 1 wins on this corpus of short notes and memories. NOT a universal default: in long ingested documents chunk 0 and chunk 7 answer different queries, so re-measure before carrying 1 to a PDF-heavy corpus. Lowering rrf_k from 60 to 20 was also measured and REJECTED -- recall fell to 0.875.",
+    "max_chunks_per_source": 1
   },
-
   "collaboration": {
     "_note": "Several people contribute to one corpus. The shared layer is an append-only log of JSONL shards on the workspace share; each machine keeps its own SQLite index and tails that log. This is a consequence of the workspace being a network share: SQLite over SMB cannot use WAL and concurrent writers corrupt it, whereas append-only files that no two processes open at once are safe there.",
     "enabled": true,
-    "shared_dir": "Z:\\Projects\\mcp_servers\\rag_store",
+    "shared_dir": "rag_store",
     "_shared_dir_note": "Where shards/ lives. Safe on a network share because a writer only ever appends to a file it created itself, and a reader drops an incomplete trailing line. The layout is shards/<username>/user__machine__date__nonce__NNNN.jsonl - one folder per contributor - so 'read everyone' and 'read only me' is a choice of directories rather than a filter applied after reading other people's documents. Shards written flat in shards/ before that layout are still read; new ones always go in the user folder. THIS IS THE DEPOSIT POINT: a collaborator's contribution is a file appearing here. It is text plus provenance, never vectors -- see the shard-vs-vector note below.",
     "_shard_vs_vector_note": "A shard holds text, provenance and visibility. It deliberately does NOT hold vectors. A vector is only comparable with other vectors produced by the same model, dimension, pooling, prefix templates and chunking -- the store's fingerprint. Copy vectors between two machines whose configs differ by even one of those and you get an index that answers every query with a confident, plausible, worse ranking and reports no error whatsoever. Copy the text and let each machine embed, and a teammate on a different model still gets a correct index of the same corpus. Vectors are a local cache of a derivation, and the log is the source of truth; rag_rebuild_index can regenerate every vector in this machine's index from the shards alone.",
-    "local_index_dir": "C:\\Users\\uti_m\\Documents\\local_shards",
-
-    "_local_index_note": "Where this machine's rag.sqlite3 lives. Empty means per-user local app data keyed by a hash of shared_dir, so two shared spaces on one box keep two indexes. A value that resolves onto a network share is refused, not warned about.",
+    "local_index_dir": "",
+    "_local_index_note": "Where this machine's rag.sqlite3 lives. Empty -- the default -- means per-user local app data keyed by a hash of shared_dir, so two shared spaces on one box keep two indexes and nothing specific to one machine has to be written into a config everyone shares. Set an absolute path to put it on a particular disk. A value that resolves onto a network share is refused, not warned about.",
     "refuse_network_local_index": true,
     "_refuse_note": "Set false only if you accept that SQLite over SMB can corrupt the index silently.",
     "user": "",
@@ -289,43 +355,74 @@
     "_sync_note": "Search tails the log first, so a colleague's answer from ten minutes ago is a candidate. Cheap when nothing changed: each shard is read from a stored byte offset.",
     "sync_interval_seconds": 120,
     "_sync_interval_note": "The periodic half of sync. 0 disables the background thread and leaves sync_on_read plus a manual rag_sync_shared as the only paths. Above 0 a daemon thread wakes on this interval and runs sweep_once: tail every readable shard, embed whatever arrived, and capture new files from watch_roots. It is a daemon thread, so it never blocks interpreter shutdown and never keeps a quitting process alive. The interval is a latency knob, not a correctness one: sync is idempotent and byte-offset based, so a missed tick costs freshness and nothing else. Set it to 0 on a machine that should never touch the share unprompted.",
-    "watch_roots": ["rag_inbox"],
+    "watch_roots": [
+      "rag_inbox"
+    ],
     "_watch_roots_note": "The capture half of the sweep: directories whose new and changed files get indexed automatically, which is what makes 'anything written here enters the corpus' true without every writer having to call a tool. Empty means nothing is auto-captured and indexing stays explicit-only. Every file found here still passes the same deny_globs, allow_roots, size cap and per-file refusal as an explicit rag_index_paths call -- auto-capture is a scheduler, not a bypass. Files are matched by content hash, so an unchanged file is skipped rather than re-embedded on every tick. The default is a dedicated inbox rather than the project root on purpose: pointing this at a whole repo sweeps generated artifacts, multi-megabyte result JSON and test fixtures into the corpus, and retrieval quality drops while the chunk count looks impressive. Add project directories here when you want them tracked, ideally narrowed to a source subfolder.",
-
     "import_others_shards": true,
     "_import_others_note": "true (the default) is the point of a shared corpus: reconcile every user folder in the shared space into this machine's index. false reads only your own user folder and your own private log. The scope is a list of directories rather than a post-read filter, so when false other people's shard bytes are never opened. Either way the skipped count is reported by rag_share_status, rag_sync_shared and rag_report_store, because 'nobody else contributed' and 'I stopped reading them' otherwise look identical.",
+    "read_dirs": [],
+    "_read_dirs_note": "Every shared repository this machine INGESTS from, as a list. Each entry is a root holding shards/, memories/ and files/ - typically another team's rag_store, a project-specific corpus, or a read-only archive someone else maintains. rag_sync_shared tails all of them into this machine's index, and a record that appears in two of them is stored once because entry ids are content hashes. This is the READ side only: output still goes to shared_dir alone, so a client deposits into one place no matter how many it reads. Empty (the default) means read shared_dir and nothing else, which is exactly how it behaved before this key existed. A location that cannot be opened is reported per source by rag_share_status, rag_sync_shared and rag_validate_config rather than failing the sync - one offline share must not look like an empty corpus, and it must not stop the other repositories from being ingested. Two spellings of one directory collapse to one source, and a location nested inside another is skipped with a reason so its files are not tailed twice.",
     "prefer_notes": true,
     "note_weight": 1.25,
     "_note_weight_note": "Boost applied to knowledge notes over raw chunks, so a recorded answer outranks the passage it was derived from. Standing (confirmed/contested) is applied on top and is derived from votes, never claimed by the author.",
-    "max_entry_bytes": 2097152,
-    "max_shard_bytes": 67108864,
-    "_shard_bytes_note": "Enforced by rotation, not by truncation: a shard that reaches this size is closed, and the next record opens a fresh __0001 file in the same user folder. A shard is never rewritten once written, which is the only reason a reader tailing a byte offset cannot be pulled backwards by someone else's compaction. Until this was enforced the value was read from this file and used nowhere, so shards grew without bound."
+    "max_entry_bytes": 262144,
+    "max_shard_bytes": 4194304,
+    "_shard_bytes_note": "Enforced by rotation, not by truncation: a shard that reaches this size is closed, and the next record opens a fresh __0001 file in the same user folder. A shard is never rewritten once written, which is the only reason a reader tailing a byte offset cannot be pulled backwards by someone else's compaction. These were lowered from 2 MiB and 64 MiB when documents stopped travelling inside the log: a shard is an index of ideas now, and a cap you never approach is not the thing keeping it small -- the docref pointer is.",
+    "_docref_note": "A file's bytes are staged into <shared_dir>/files/<sha256[:2]>/<sha256><ext> and the log carries only a docref://<sha256> pointer plus a summary. rag_index_paths and the sweep do this automatically; if the share is unwritable the text goes into the record instead, because a pointer to bytes that were never written is a document that exists everywhere and opens nowhere. Another machine reads the pointer, fetches the file from the shared store, checks it against the sha256, and embeds it locally.",
+    "queue_offline_writes": true,
+    "_queue_offline_writes_note": "When <shared_dir> cannot be written, a shared-visibility record is spooled to <local_index_dir>/outbox and indexed locally anyway, and a memory shard is spooled whole to <local_index_dir>/outbox_memories. The next sync or sweep delivers both -- records by appending them to a shard, memory shards by copying them to <shared_dir>/memories under their own name -- and only then removes the spool. Queued is reported as queued by every publish, because a write that quietly did not publish is how a team loses a week of contributions and finds out at the worst moment. Set false to make an unreachable share a hard error instead of a delay.",
+    "max_memory_bytes": 65536,
+    "_max_memory_bytes_note": "One memory shard is one idea in one file under <shared_dir>/memories/<user>/<id>.jsonl. This bounds the whole file, so an idea that cannot fit inside it is the signal to split the idea or to put the bulk in the files store and reference it -- not a signal to raise the limit.",
+    "memory_disable_after_votes": 20,
+    "memory_disable_below_favor": 0.75,
+    "_memory_vote_note": "Any client that pulled a memory shard can vote on it with rag_memory_vote; votes are per voter, so a second vote replaces the first. At memory_disable_after_votes distinct voters the shard is decided, and below memory_disable_below_favour it is disabled: its chunks stop being retrieved by the vector path and the keyword path on every machine. Below the vote floor nothing is disabled -- three people disliking a new idea is not a verdict, and a corpus that retires content on thin evidence retires the interesting content first. Both states are reported apart, so a rejected idea is never mistaken for an unjudged one."
   },
-
   "security": {
     "_note": "A RAG store is a plaintext copy of everything it indexed, and its contents get pulled into model context. These are not optional hardening niceties.",
-    "allow_roots": ["", "Z:\\Projects\\mcp_servers", "\\\\blackwall\\Public\\Projects\\mcp_servers"],
-    "_allow_roots_note": "Empty entry means workspace_root. Indexing refuses anything outside these roots, so a stray path cannot quietly pull the home directory into the corpus. Roots and candidates are both resolved before they are compared: a mapped or symlinked drive is not an escape, and a link that leaves the root still is one.",
-    "_allow_roots_history": "The empty entry used to reach realpath(\"\"), which is the PROCESS WORKING DIRECTORY -- for a server spawned by an editor, the editor's install directory. Every file in the workspace was then refused as a symlink escape while the guard pointed at a directory it never meant to guard. path_block_reason() now resolves an empty entry to workspace_root, which derives from _rag_config's own module location and so is independent of where the process was launched. Verified from cwd=C:\\WINDOWS: workspace file allowed, C:\\Windows and ~/.ssh refused, deny_globs intact.",
-    "_allow_roots_why_still_explicit": "Transitional belt-and-braces, not a workaround. Once every rag-tools process is running the fixed code, this list can be just [\"\"]. Until then a server that has not restarted still resolves \"\" to its own cwd, so the absolute spellings are kept alongside it; the old code drops the empty entry as falsy and the new code maps it to the workspace, so both behave correctly. Z: is a mapped link to the UNC share and the guard compares resolved paths, which is why both spellings are listed.",
-    "_allow_roots_why_safe": "Widening this to the workspace is not a loosening: the previous effective root was an unrelated IDE directory, which blocked legitimate indexing while protecting nothing that deny_globs and refuse_symlink_escapes do not already protect. Credential material is still refused by name (*.key, *.pem, *.enc, *vault*, *secret*, *credential*, .env, .netrc) and lives under ~ , outside this root regardless.",
+    "allow_roots": [
+      ""
+    ],
+    "_allow_roots_note": "Indexing refuses anything outside these roots, so a stray path cannot quietly pull the home directory into the corpus. The single empty entry means workspace_root -- the directory holding this file, derived from _rag_config's own module location and therefore independent of where the process was launched. Roots and candidates are both resolved before they are compared: a mapped or symlinked drive is not an escape, and a link that leaves the root still is one. Add an absolute path here to index outside the workspace.",
+    "_allow_roots_history": "The empty entry used to reach realpath(\"\"), which is the PROCESS WORKING DIRECTORY -- for a server spawned by an editor, the editor's install directory. Every file in the workspace was then refused as a symlink escape while the guard pointed at a directory it never meant to guard. path_block_reason() now resolves an empty entry to workspace_root. Verified from cwd=C:\\WINDOWS: workspace file allowed, C:\\Windows and ~/.ssh refused, deny_globs intact.",
+    "_allow_roots_why_safe": "Widening the root to the workspace is not a loosening: the previous effective root was an unrelated IDE directory, which blocked legitimate indexing while protecting nothing that deny_globs and refuse_symlink_escapes do not already protect. Credential material is still refused by name (*.key, *.pem, *.enc, *vault*, *secret*, *credential*, .env, .netrc) and lives under ~ , outside this root regardless.",
     "deny_globs": [
-      ".env", ".env.*", "*.key", "*.pem", "*.p12", "*.pfx", "id_rsa*",
-      "*vault*", "*credential*", "*secret*", "*.enc", "secrets.json",
-      ".git-credentials", "*.netrc", "credentials"
+      ".env",
+      ".env.*",
+      "*.key",
+      "*.pem",
+      "*.p12",
+      "*.pfx",
+      "id_rsa*",
+      "*vault*",
+      "*credential*",
+      "*secret*",
+      "*.enc",
+      "secrets.json",
+      ".git-credentials",
+      "*.netrc",
+      "credentials"
     ],
     "refuse_symlink_escapes": true,
     "max_file_bytes": 4194304,
     "redact_queries_from_logs": true,
     "_redact_note": "Queries are user text and can be the most sensitive thing in the pipeline. Logged as a length and a hash, never verbatim.",
-    "never_store_raw_model_output": true
+    "never_store_raw_model_output": true,
+    "phi_guard": {
+      "_note": "Refuses writes that carry HIPAA identifiers or subject-level data. Enforced at the two shard write chokepoints (append_entry, publish_memory), so it covers rag_index_text, rag_contribute_note, rag_memory_put, rag_index_paths, rag_index_url and the background sweeper. It matches identifier SHAPES and cannot read prose, so a clean verdict is not a claim of safety -- the rule that protects subjects is not pasting their data.",
+      "_standard": "The refused set is the HIPAA Privacy Rule Safe Harbor list: 18 identifier categories A-R, 45 CFR 164.514(b)(2), per endnote 15 of the HHS OCR Summary of the HIPAA Privacy Rule (the OCR summary PDF this rule was written against, identified by sha256 5d9b0ed5336cecffd0ab569d2315f5b6de6db0eff644f7b91dfcc6454a490111 rather than by a local path, which means nothing to another machine). Plus the actual-knowledge clause of that endnote as a combination check, the psychotherapy-notes rule (164.508(a)(2)), and the marketing/remuneration restriction (p12).",
+      "_limited_data_set": "A limited data set (164.514(e)) is NOT shareable through this corpus even though it is a lawful research artefact: it may retain dates and town/city/State/ZIP, but only where the recipient signs a data use agreement. This share is a folder every machine tails, so no recipient can be bound to a DUA and only fully de-identified content may be published.",
+      "_why_refuse_not_warn": "p5 of the summary: a business associate needs a written agreement, and a covered entity may not authorize a business associate to make any use or disclosure that would violate the Rule. Every other contributor's machine is precisely that -- it receives our writes with no agreement, no sanctions and no way to un-send one. A warning would put the decision on the person under the most time pressure to ignore it.",
+      "enabled": true,
+      "scan_private": true,
+      "_scan_private_note": "Private records never reach the share, but they are still written to a plaintext local store and searched back into context on this machine. Local reduces the blast radius; it does not make pasting subject data safe.",
+      "rules_off": [],
+      "_rules_off_note": "The only way to relax a rule, and it lives here rather than in a call argument on purpose: a per-call override is the argument passed once because a call was inconvenient, and then forever. Disabling a rule id here leaves the decision on disk. Run rag_scan_store_for_phi afterwards to see what the disabled rule had been catching. Rule ids: phi_guard.rule_ids('both').",
+      "_preflight_note": "rag_check_deidentification runs the same rules against a draft and reports which Safe Harbor categories are still present, so a note can be cleaned before it is submitted rather than discovered at the refusal."
+    },
+    "_never_store_note": "Enforced, and stated precisely because the literal reading is impossible: the store exists to persist model output, in the form of embedding vectors. What this governs is PROVENANCE. Every answer rag_answer's generator produces is hashed into a generated_output ledger that holds a sha256 and metadata and deliberately no text column, and any write whose body is byte-identical to a recorded answer is refused with MODEL_OUTPUT_NOT_INDEXABLE at both publish chokepoints, before the outbox. Without it a generated answer can be indexed as a note, returned by the next query as a sourced passage, and cited as evidence for the very claim it was invented from -- a loop that gets more confident every time it runs. Exact hash only: a paraphrase is not refused, and bodies under 32 characters are not compared. Defaults to true when the key is absent."
   },
-
   "logging": {
-    "level": "info",
-    "server_log_file": "rag_store/logs/llama-server.log",
-    "log_requests": false,
-    "rotate_mb": 32,
-    "keep_files": 3
+    "server_log_file": "rag_store/logs/llama-server.log"
   }
 }
