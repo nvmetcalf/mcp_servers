@@ -1,6 +1,6 @@
 {
   "system_metadata": {
-    "generated_utc": "2026-12-05T22:44:59Z",
+    "generated_utc": "2026-12-07T01:08:53Z",
     "generated_by": "_generate_registry.py (live stdio tools/list per server)",
     "note": "Every entry here is read back from a registered FastMCP tool. Regenerate after editing any server file; do not hand-edit.",
     "sdk_import": "from mcp.server.mcpserver import MCPServer",
@@ -3722,7 +3722,7 @@
           "side_effects": "read_only_compute"
         },
         "rag_share_status": {
-          "description": "Who has contributed to the shared space, and how current this machine is.\n\nReads the log rather than the index, so it answers 'has anyone else said\nanything' even on a machine that has never synced or embedded anything. With\ncollaboration.import_others_shards off it still lists the folders it declined\nto read, because a contributor count of one means something different when the\nother shards were skipped than when they were empty.",
+          "description": "Who has contributed to the shared space, and how current this machine is.\n\nReads the log rather than the index, so it answers 'has anyone else said\nanything' even on a machine that has never synced or embedded anything. With\ncollaboration.import_others_shards off it still lists the folders it declined\nto read, because a contributor count of one means something different when the\nother shards were skipped than when they were empty.\n\nread_locations breaks the corpus down per configured source, and carries a\nproblem string for any location it could not open. A contributor list that is\nthin because a share is offline has to be distinguishable from one that is thin\nbecause nobody wrote anything.",
           "required_parameters": [],
           "parameters": {},
           "side_effects": "read_only_compute"
@@ -3771,7 +3771,7 @@
           "side_effects": "read_only_compute"
         },
         "rag_sync_shared": {
-          "description": "Tail the shared log into this machine's index, then embed what is new.\n\nThis is how someone else's contribution becomes searchable here. It is cheap\nwhen nothing changed: each shard is read from a stored byte offset, so cost is\nproportional to what arrived, not to the size of the corpus. Vectors are\nrebuilt locally from shared text rather than copied, which is why a teammate\nrunning a different embedding model still gets a coherent index.\n\nWhich folders count as the shared log is decided by\ncollaboration.import_others_shards, which defaults to reading every user\nfolder. The reply carries the scope and the number of shards skipped, so a\nnarrowed import is visible in the output rather than implied by silence.",
+          "description": "Tail the shared log into this machine's index, then embed what is new.\n\nThis is how someone else's contribution becomes searchable here. It is cheap\nwhen nothing changed: each shard is read from a stored byte offset, so cost is\nproportional to what arrived, not to the size of the corpus. Vectors are\nrebuilt locally from shared text rather than copied, which is why a teammate\nrunning a different embedding model still gets a coherent index.\n\nWhich folders count as the shared log is decided by\ncollaboration.import_others_shards, which defaults to reading every user\nfolder. The reply carries the scope and the number of shards skipped, so a\nnarrowed import is visible in the output rather than implied by silence.\n\ncollaboration.read_dirs makes the shared log a LIST of repositories rather than\none directory: every location is tailed into this machine's index, while writes\nstill go to collaboration.shared_dir alone. read_locations reports each source\nseparately, including any that could not be opened, so a share that is offline\nis not mistaken for a share that is empty.",
           "required_parameters": [],
           "parameters": {
             "reindex": {

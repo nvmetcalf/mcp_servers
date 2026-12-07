@@ -125,9 +125,16 @@ Two config keys cause most pain:
 - `collaboration.local_index_dir` must be on **local disk**. `open_store` refuses
   a network-share SQLite path, and SQLite over a share is how a store gets locked
   or corrupted.
-- `collaboration.shared_dir` is the team's append-only log. Point everyone at one
-  directory; each machine rebuilds its own index from it, so teammates can run
-  different embedding models and still get a coherent index.
+- `collaboration.shared_dir` is the team's append-only log AND the single place a
+  client writes. Point everyone at one directory; each machine rebuilds its own
+  index from it, so teammates can run different embedding models and still get a
+  coherent index.
+- `collaboration.read_dirs` is the read side, as a list: additional repositories to
+  ingest at sync time, each holding its own `shards/`, `memories/` and `files/`.
+  Writes still go to `shared_dir` alone, so a client deposits into one place however
+  many it reads. Empty (default) reads only `shared_dir`. A location that cannot be
+  opened is reported per source instead of failing the sync, and a record present in
+  two locations is stored once because entry ids are content hashes.
 
 Give `rag-tools` a 420-second timeout. A rebuild re-embeds the whole corpus, and
 the timeout does **not** cancel the work — later calls queue behind it and time

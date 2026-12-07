@@ -26,7 +26,7 @@ detail actually lives.
 | [How the pieces fit together](#how-the-pieces-fit-together) | **Nine diagrams**: one tool call, the whole surface, cross-machine sync, then six per-area data-flow chains |
 | [Requirements](#requirements) · [Install](#install) · [Point the config at your checkout](#point-the-config-at-your-checkout) | Getting it running |
 | [Register the servers with your agent](#register-the-servers-with-your-agent) | Cline, Roo Code, Open WebUI |
-| [Enable the shared memory server (optional)](#enable-the-shared-memory-server-optional) | The shared folder, what the two directories hold, files-as-pointers, memory shards, voting, offline behaviour, remote models |
+| [Enable the shared memory server (optional)](#enable-the-shared-memory-server-optional) | The shared folder, what the two directories hold, **notes vs. memories vs. documents and the two meanings of "shard"**, the three labels on a record, files-as-pointers, voting, offline behaviour, remote models |
 | [The JSONL on disk](#the-jsonl-on-disk-every-object-and-why-it-is-there) | **Every object in the log**: line format, the six envelope fields, all seven ops, the full field dictionary, the four apply outcomes, the validation contract in order, where the PHI guard runs |
 | [Archive credentials (XNAT / LONI)](#archive-credentials-xnat--loni) | The Fernet vaults and the env vars LONI needs |
 | [Verify the install](#verify-the-install) | The gate suite and how to read its trailer |
@@ -801,9 +801,18 @@ otherwise corrupt it.
 
 <local_index_dir>/               your filing cabinet — MUST be local disk
 ├── rag.sqlite3                  the index: chunks, vectors, votes, standings
+├── private_shards/<user>/       the same log format, never shared. A record
+│                                published with `visibility=private` lands here,
+│                                and no other machine can read it by asking —
+│                                there is no filter that would find it, because
+│                                it was never written where anyone else looks.
 ├── outbox/                      log records that could not be delivered yet
 └── outbox_memories/             whole memory shards that could not be delivered
 ```
+
+So there are **three** places a shard file lives, and only two of them are the
+activity log: `shards/` (shared, rotating), `private_shards/` (local, rotating,
+same format), and `memories/` (shared, one idea per file, never rotating).
 
 One consequence of that layout surprises people: **the vectors are not shared.**
 They live only in your SQLite file. A vector is only comparable with other
@@ -811,6 +820,177 @@ vectors produced by the same model, the same pooling and the same chunking — s
 the log carries text and provenance, and every machine does its own maths. A
 teammate running a different embedding model still gets a correct index of the
 same corpus, which would not be true if the numbers travelled.
+
+### Notes, memories, documents, and shards
+
+The word **shard** is overloaded here, and that is the single most common source
+of confusion before reading the code. It names *a file in the shared folder*, and
+two of those folders hold files with opposite lifecycles:
+
+- An **activity-log shard** (`shards/<user>/*.jsonl`) is a **rotating container of
+  many records** — a new file per day, closed at a size cap and rolled to the next
+  number. Notes and documents live inside these.
+- A **memory shard** (`memories/<user>/<id>.jsonl`) is **one record, one file**,
+  written once and never touched again.
+
+So "is a note a shard?" has no useful answer until someone says which folder.
+Ask instead: *which kind of content, and which file holds it?*
+
+The three at a glance. Only the last two are the confusing pair:
+
+| | **document** | **note** | **memory** |
+| --- | --- | --- | --- |
+| What it is | A thing: a file, a URL, a paper | An **answer to a question** | A **claim you can name** |
+| Written by | `rag_index_paths`, `rag_index_url`, `rag_index_text` | `rag_contribute_note` | `rag_memory_put` |
+| `op` / `kind` | `put_doc` / `document` | `put_note` / `note` | `put_mem` / `memory` |
+| Where the bytes live | In `files/<sha256>/`; the log carries a `docref://` pointer | A line in your activity-log shard | Its own file in `memories/` — **never** the activity log |
+| Its address | `source_id` = `file:<path>` or `url:<url>` | `note:` + a hash **of the question** | `mem_id` = a slug **derived from the title** |
+
+#### A note is filed under a question. A memory is filed under a name.
+
+That one sentence is the entire difference, and every other difference falls out
+of it mechanically. The same fact, written both ways:
+
+```
+rag_contribute_note(
+    question="Does the sweeper re-capture changed files?",
+    answer="Yes — within one tick, but only inside a watch root.")
+```
+
+That becomes `source_id = "note:" + sha16(question.lower())` — a hash **of the
+question**. You cannot predict it, cannot say it out loud, cannot paste it into a
+rules file. It is an address only a machine can use.
+
+```
+rag_memory_put(
+    title="sweeper-recaptures-changed-files",
+    summary="The sweeper re-captures changed files within one tick, inside "
+            "watch roots only.")
+```
+
+That becomes `mem_id = "sweeper-recaptures-changed-files"` — a slug derived from
+the title, or given explicitly. You *can* paste that into `clinerules.txt`, quote
+it in a review, or tell a teammate to go read
+`sweeper-recaptures-changed-files`.
+
+> **A note is retrieved. A memory is cited.**
+
+#### What that one choice forces
+
+Neither column is a design decision someone made separately. Each is what you are
+forced into by how the thing is addressed.
+
+| Question-keyed ⇒ a **note**… | Name-keyed ⇒ a **memory**… |
+| --- | --- |
+| Asking the same question again (case-insensitively) yields the **same** `source_id`, so `_apply_put` retires your previous answer on the spot. **Correcting a note is answering it again.** | A correction has a different slug, so a different `source_id`, so nothing replaces anything. `supersedes` therefore has to be *acted on at publish time*, and it replies with `supersedes.applied` — **read it**; `false` means the wrong claim is still being retrieved. |
+| `supersedes` on a note is **inert**. It is stored as provenance and retires nothing, because the retirement already happens by `source_id`. To retire without re-answering, use `rag_supersede_note`. | The file is created exclusively — a repeated `mem_id` is refused with `MEMORY_EXISTS` — because a vote must be a verdict on a fixed body of words, not on whatever the file happened to contain when it was cast. |
+| Votes set a **standing**: `candidate` → `confirmed` (two up-votes) or `contested`. A contested note is **down-weighted (×0.6) but still retrieved**; only `superseded` is dropped from results. | Votes can **disable** it. The flag is mirrored onto `entry` *and* `chunk` so the vector path and the keyword path both stop returning it, on every machine. |
+| It carries the `note_weight` boost (1.25), so a recorded answer outranks the passage it was distilled from. | No boost. It is not a distillation of something else — it stands on its own. |
+
+One more consequence worth knowing, because it explains a strange-looking rule:
+**a memory's votes do not live next to the memory.** The memory is a file under
+`memories/`; `memory_vote` records are lines in contributors' activity logs. That
+is why a vote for a memory that has not arrived yet is *kept* rather than
+discarded — the two travel on different channels, so the verdict can arrive
+before the idea. A note has no such problem: it and its votes are the same kind of
+line in the same kind of file.
+
+Two traps that come from this same split:
+
+- **Renaming a memory orphans its votes.** The id is derived from the title, so
+  rewording the title publishes a *second* memory instead of editing the first —
+  and `MEMORY_EXISTS` will not catch it, because the slug changed. Pass an
+  explicit `memory_id` whenever the name is the point.
+- **A retired note can leave a living mirror.** The same claim often exists as
+  both. Suppress the note and the memory can become the top hit for the exact
+  query you were trying to clean. Retire both, then search again to confirm —
+  a retirement you have not re-searched for is a retirement you have not checked.
+
+#### How each one changes the thinking of whoever finds it
+
+Both are retrieved by search — a memory is chunked and embedded like anything
+else. What differs is what you *do* with the hit.
+
+**A note answers the question in front of you.** An agent is debugging why
+`rag_search` keeps missing an exact function name, so it searches the corpus:
+
+> **Q:** Why does `rag_search` return nothing for an exact function name?
+> **A:** Embeddings are weak on literals — identifiers, error strings, numbers.
+> Use `rag_search_keyword`; it is FTS5 and matches exactly.
+
+This changes the *next tool call*. The effect is narrow and immediate, and three
+things follow from it being a note:
+
+- **It arrives with a standing, and the standing is part of the answer.**
+  `confirmed` means two distinct voters found it useful. `contested` means
+  readers disagree — and it was already multiplied by 0.6 on the way up, so you
+  are seeing it *despite* the corpus doubting it. Relay the standing with the
+  answer instead of passing a disputed claim off as settled.
+- **It is scoped to a question, not to a situation.** Phrase your problem far
+  enough from the stored question and you get the raw source back instead, and
+  re-derive from scratch. That is the price of question-keying, and it is why the
+  question text is worth writing as carefully as the answer.
+- **It cannot be cited.** There is no way to tell a teammate "go read the note
+  about this" — the address is a hash. It shapes the one conversation it is
+  retrieved into, then vanishes until the next matching question.
+
+**A memory changes what you would decide next time.** The same team later settles
+on a rule and writes it down:
+
+> **`never-report-an-interrupted-suite-as-passed`** — a `_verify_all.py` run
+> whose output has no `[RUN COMPLETE]` trailer was *interrupted*, not successful.
+> Rerun it. Never report absent gates as passing, and never report them as broken.
+
+The effect differs in kind, not in degree:
+
+- **It is a policy, not an answer.** It does not resolve the question you asked.
+  It constrains what you are permitted to conclude about any run you are about to
+  report — including runs nobody asked about.
+- **It can be quoted.** "That breaks
+  `never-report-an-interrupted-suite-as-passed`" works in a review, a commit
+  message, or a rules file, because the name is a slug a human can type. A note
+  can never do this.
+- **It carries a verdict, not a standing.** Readers vote; once the vote floor is
+  reached, favour below the threshold **disables** it and its chunks stop being
+  retrieved on every machine. A wrong rule stops steering anyone. A contested note
+  just steers them a little less.
+- **It is immutable, so correcting it is a public act.** You do not edit it — you
+  publish a corrected memory naming the old one in `supersedes`, then read
+  `supersedes.applied` to confirm the old one actually stopped steering people.
+
+So: **a note shortens the path to an answer; a memory narrows the set of moves
+you consider.** A note is evidence you consume and set down. A memory is a rule
+you can point at, argue with by vote, and eventually retire.
+
+One caveat the code does *not* enforce, so do not infer it: `confirmed` needs two
+**distinct** voters and an author cannot reach it alone, but nothing refuses an
+author's own up-vote on their own note — the author can be one of the two.
+`rag_vote_note` reports `authored_by` so you can see it; judge accordingly.
+
+Which one to use, as a single test: **can you finish the sentence "Remember that
+___" with a rule you might later want to cite or retract?** Then it is a memory.
+If what you actually have is the question someone will type, it is a note. If it
+is long, it is a document — `MEMORY_TOO_LARGE` is telling you the format is wrong,
+not that the limit is too low.
+
+### Three labels on every record, not one taxonomy
+
+Each content record carries two more labels that are *not* its kind. Collapsing
+these into the kind is the second common mistake, because only one of them is
+searchable:
+
+| Axis | Values | Question it answers |
+| --- | --- | --- |
+| `kind` | `document`, `note`, `memory`, `image`, `audio` | *What shape is this?* Structural — derived from the op or the MIME type. |
+| `content_type` | `problem`, `solution`, `guardrail`, `information`, `template` | *What is it for?* Semantic, and **filterable** — every search tool can return only guardrails, or only templates. |
+| `visibility` | `shared`, `private` | *Who can see it?* A **path** choice: `private` is written under the local index dir and never reaches the share at all. |
+
+So a memory may carry `content_type=guardrail` and a note may carry
+`content_type=solution`: the kind says where the thing lives, the content type
+says what job it does. `content_type_src` records whether the author stated it
+(`explicit`) or the server inferred it from the wording (`inferred`), so a guess
+can be discounted by a later reader. `tags` are none of the three — free text,
+returned in hits, **not filterable**; filter on `content_type` instead.
 
 ### Files are pointed at, not pasted in
 
@@ -1069,7 +1249,10 @@ silently drop every vote after the first.
 ### The seven ops, and the two kinds of object they are
 
 Three ops **put content**; four ops are **about** somebody else's record. The
-split decides which checks run.
+split decides which checks run. For what the three content kinds *are* and where
+each one's bytes live, see
+[Notes, memories, documents, and shards](#notes-memories-documents-and-shards)
+rather than reading this table as the taxonomy.
 
 | `op` | Kind | Written by | What it does when a reader applies it |
 | --- | --- | --- | --- |
@@ -1265,7 +1448,7 @@ proves nothing.
 ## Tool reference
 
 <!-- BEGIN GENERATED TOOL REFERENCE -->
-Total: **141 tools across 18 servers**, read back from a live `tools/list` handshake with each server (registry generated 2026-12-05T22:44:59Z). Regenerate with `python _generate_readme_tools.py`; never hand-edit these tables.
+Total: **141 tools across 18 servers**, read back from a live `tools/list` handshake with each server (registry generated 2026-12-07T01:08:53Z). Regenerate with `python _generate_readme_tools.py`; never hand-edit these tables.
 
 Required arguments are listed; every other parameter is optional and self-describing in the tool schema. `Effects` marks a tool that touches the network, the disk, or a subprocess, so you can tell what a call will do before you make it.
 

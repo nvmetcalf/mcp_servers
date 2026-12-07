@@ -502,6 +502,18 @@ COLLAB_DEFAULTS = {
     # The default is the point of a shared corpus: pull in everyone's shards and
     # reconcile them locally. Set false to read only your own user folder.
     "import_others_shards": True,
+    # Where to READ the shared log from, as a list. The write target stays
+    # collaboration.shared_dir, singular, so a client still deposits into exactly
+    # one place while being able to ingest from several repositories. Empty means
+    # "read the write location", which is how it behaved before this key existed.
+    "read_dirs": [],
+    "_read_dirs_note": "Each entry is a shared repository root holding shards/, "
+                       "memories/ and files/. Sync tails every one of them into "
+                       "this machine's index; a record present in two of them "
+                       "lands once, because entry ids are content hashes. An "
+                       "unreadable location is reported per source rather than "
+                       "failing the sync, so one dead mount does not look like an "
+                       "empty corpus. Empty or absent reads only shared_dir.",
 }
 
 
@@ -524,7 +536,41 @@ def collab(cfg) -> dict:
     # could be absent, and a default that cannot be reached is how the suite=
     # taxonomy bug stayed invisible: the fallback reads as the live rule.
     out["import_others_shards"] = _bool_arg(out["import_others_shards"], True)
+    out["read_dirs"] = _normalise_read_dirs(out.get("read_dirs"))
     return out
+
+
+def _normalise_read_dirs(value) -> list:
+    """collaboration.read_dirs reduced to a clean list of strings.
+
+    A hand-edited JSON file carries a bare string as easily as a one-element list,
+    and a half-finished edit leaves blank entries. Both are accepted and reduced to
+    what was meant, because a read location dropped on a formatting technicality
+    is a corpus that quietly stops growing.
+    """
+    if value is None:
+        return []
+    items = value if isinstance(value, (list, tuple)) else [value]
+    cleaned = []
+    for item in items:
+        text = str(item or "").strip()
+        if text:
+            cleaned.append(text)
+    return cleaned
+
+
+def _real_key(path: str) -> str:
+    """A comparison key for a directory: resolved, and case-folded for Windows.
+
+    Two spellings of one share are one share. Z:\\ and \\\\blackwall\\Public are the
+    same bytes through a different redirect, and a config that lists both would
+    otherwise tail every shard file twice and report twice the contributors.
+    """
+    try:
+        return os.path.normcase(os.path.realpath(path))
+    except OSError:
+        return os.path.normcase(os.path.abspath(path))
+
 PHI_GUARD_DEFAULTS = {
     # On by default, and a config file written before this block existed still
     # loads -- the same rule that lets a pre-multi-user config work.
@@ -691,6 +737,117 @@ def memories_dir(cfg) -> str:
     """
     root = shared_root(cfg)
     return os.path.join(root, "memories") if root else ""
+
+
+def read_roots(cfg) -> list:
+    """Every shared repository this machine ingests FROM, in config order.
+
+    collaboration.read_dirs is the list; collaboration.shared_dir stays the single
+    place this machine WRITES. An empty read_dirs means "read the write location and
+    nothing else", which is precisely the behaviour from before the list existed, so
+    a config file written for the old code changes nothing when this lands.
+
+    Each entry is {"index", "root", "label", "problem", "is_write_root"}. A location
+    that cannot be read carries a problem string instead of vanishing from the list.
+    That distinction is the whole point: one dead mount out of three must not fail
+    the sync, and it must not read as a share that simply holds nothing either. Both
+    look identical from a shard count of zero, and only one of them is an outage.
+    """
+    co = collab(cfg)
+    raw = co["read_dirs"] or [co["shared_dir"]]
+    write_root = _rag_config.resolve(cfg, co["shared_dir"])
+    resolved, seen = [], set()
+    for text in raw:
+        root = _rag_config.resolve(cfg, text)
+        key = _real_key(root)
+        if key in seen:
+            continue  # the same share spelled two ways is one share, not two feeds
+        seen.add(key)
+        resolved.append({"root": root, "configured": text})
+    out = []
+    for i, item in enumerate(resolved):
+        label = os.path.basename(str(item["root"]).rstrip("\\/")) or item["root"]
+        entry = {"index": i, "root": item["root"], "configured": item["configured"],
+                 "label": label, "problem": "",
+                 "is_write_root": bool(write_root)
+                 and _within(write_root, item["root"])
+                 and _within(item["root"], write_root)}
+        # A root nested inside another configured root would tail the same files
+        # twice. Content hashes make the index survive that, but it doubles the shard
+        # rows and the contributor tally, which is a wrong report rather than merely
+        # wasted work -- so the child is skipped and the reason is named.
+        for other in resolved:
+            if other is not item and _within(other["root"], item["root"]):
+                entry["problem"] = (
+                    "nested inside the read location %s and therefore skipped; its "
+                    "files are already read through that parent" % other["root"])
+                break
+        if not entry["problem"] and not os.path.isdir(item["root"]):
+            entry["problem"] = "does not exist or is not a directory"
+        out.append(entry)
+    grouped = {}
+    for entry in out:
+        grouped.setdefault(entry["label"], []).append(entry)
+    for label, group in grouped.items():
+        if len(group) > 1:
+            for entry in group:
+                entry["label"] = "%s%d" % (label, entry["index"] + 1)
+    return out
+
+
+def usable_read_roots(cfg) -> list:
+    """The read locations that can actually be read right now."""
+    return [r for r in read_roots(cfg) if not r["problem"]]
+
+
+def read_shards_dirs(cfg) -> list:
+    """<root>/shards for every readable location. Empty list means read nothing."""
+    return [os.path.join(r["root"], "shards") for r in usable_read_roots(cfg)]
+
+
+def read_files_dirs(cfg) -> list:
+    """<root>/files for every readable location, write root first.
+
+    Ordered write-root-first on purpose: a document staged locally and referenced by
+    a shard from elsewhere resolves against the copy this machine can also refresh,
+    and a content-addressed store means the first match is the same bytes anyway.
+    """
+    roots = read_roots(cfg)
+    ordered = ([r for r in roots if r["is_write_root"] and not r["problem"]]
+               + [r for r in roots if not r["is_write_root"] and not r["problem"]])
+    return [os.path.join(r["root"], "files") for r in ordered]
+
+
+def read_memories_dirs(cfg) -> list:
+    """<root>/memories for every readable location."""
+    return [os.path.join(r["root"], "memories") for r in usable_read_roots(cfg)]
+
+
+def shard_label(cfg, path: str) -> str:
+    """A shard path shown relative to the location that carries it.
+
+    With one shared location the path alone identifies everything. With several, two
+    repositories can hold a file of the same name from the same contributor, and a
+    report that renders both as "alice/alice__box__....jsonl" hides the one fact that
+    distinguishes them. The source label is prefixed only when there is more than one
+    location to be confused between.
+    """
+    roots = read_roots(cfg)
+    multi = len([r for r in roots if not r["problem"]]) > 1
+    for root in ([r["root"] for r in roots] + [shared_root(cfg)]):
+        if not root:
+            continue
+        for leaf in ("shards", "memories", "files"):
+            base = os.path.join(root, leaf)
+            if _within(base, path):
+                rel = _relative_shard(path, base)
+                if multi:
+                    label = next((r["label"] for r in roots
+                                  if r["root"] == root), "")
+                    return "%s:%s/%s" % (label, leaf, rel)
+                return "%s/%s" % (leaf, rel)
+    return str(path).replace("\\", "/")
+
 
 
 def outbox_dir(cfg):
@@ -1764,6 +1921,12 @@ def shard_inventory(cfg):
     files are never opened - which matters on a share whose bytes are other people's
     documents.
 
+    Several locations. collaboration.read_dirs names every repository this machine
+    ingests from, and the write target stays collaboration.shared_dir alone. Each
+    location contributes its own shards/, memories/ and legacy flat shards, and one
+    that cannot be read is reported per source instead of failing the pass -- a
+    teammate's unplugged drive is not this machine's outage.
+
     Two things are read regardless. This user's own private log, because
     read_scope 'all' means shared content plus your own. And legacy shards written
     flat in the shard root before per-user folders existed, because they hold real
@@ -1771,12 +1934,11 @@ def shard_inventory(cfg):
     """
     co, who = collab(cfg), identity(cfg)
     me = who["user"]
-    import_others = bool(co.get("import_others_shards", True))
-    root = shards_dir(cfg)
+    import_others = bool(co["import_others_shards"])
     own_shared, _sp = shared_user_shards_dir(cfg, me)
     own_private, _pp = private_user_shards_dir(cfg, me)
     notes, paths, foreign = [], [], []
-    own_real = os.path.realpath(own_shared) if own_shared else ""
+    my_folder = _user_folder_name(me)
 
     paths.extend(_shard_files_in(own_shared))
     paths.extend(_shard_files_in(own_private))
@@ -1805,49 +1967,100 @@ def shard_inventory(cfg):
     elif outbox_problem:
         notes.append("the local write queue is unusable: %s" % outbox_problem)
 
-    other_folders, foreign_bytes = 0, 0
-    if root and os.path.isdir(root):
-        for entry in sorted(os.listdir(root)):
-            folder = os.path.join(root, entry)
-            if not os.path.isdir(folder):
-                continue
-            if own_real and os.path.realpath(folder) == own_real:
-                continue
-            blocked = _folder_escapes_root(folder, root)
-            if blocked:
-                notes.append("shard folder %s was not read: %s" % (entry, blocked))
-                continue
-            other_folders += 1
-            found = _shard_files_in(folder)
-            if import_others:
-                paths.extend(found)
-            else:
-                foreign.extend(found)
-
-    # Memory shards live beside the activity log and not inside it, and are read
-    # by the same tail under the same scope rule: a contributor folder that
-    # resolves outside the share is never read, and import_others_shards=false
-    # means other people's idea files are never opened rather than opened and then
-    # filtered. Same reader, same offsets, one code path -- a second sync
-    # implementation for memories is a second implementation that drifts.
+    foreign_bytes = 0
+    other_folders = 0
     memory_files = 0
-    mem_root = memories_dir(cfg)
-    if mem_root and os.path.isdir(mem_root):
-        for entry in sorted(os.listdir(mem_root)):
-            folder = os.path.join(mem_root, entry)
-            if not os.path.isdir(folder):
-                continue
-            blocked = _folder_escapes_root(folder, mem_root)
-            if blocked:
-                notes.append("memory folder %s was not read: %s"
-                             % (entry, blocked))
-                continue
-            found = _shard_files_in(folder)
-            if import_others or entry == _user_folder_name(me):
-                paths.extend(found)
-                memory_files += len(found)
+    legacy_total = 0
+    roots_report = []
+    # One pass per configured location, and a location that cannot be read is
+    # recorded rather than fatal. The alternative is that a teammate's offline
+    # external drive stops this machine from ingesting the two repositories it CAN
+    # reach, and a failed sync with no explanation reads exactly like a corpus
+    # nobody has written to.
+    for src in read_roots(cfg):
+        per = {"index": src["index"], "label": src["label"], "root": src["root"],
+               "shards_dir": os.path.join(src["root"], "shards"),
+               "is_write_root": src["is_write_root"],
+               "readable": not src["problem"], "problem": src["problem"],
+               "shards_read": 0, "foreign_shards": 0, "other_user_folders": 0,
+               "legacy_flat_shards": 0, "memory_shards": 0}
+        if src["problem"]:
+            notes.append("read location %s (%s) was not read: %s"
+                         % (src["label"], src["root"], src["problem"]))
+            roots_report.append(per)
+            continue
+        root = per["shards_dir"]
+        if root and os.path.isdir(root):
+            for entry in sorted(os.listdir(root)):
+                folder = os.path.join(root, entry)
+                if not os.path.isdir(folder):
+                    continue
+                blocked = _folder_escapes_root(folder, root)
+                if blocked:
+                    notes.append("shard folder %s was not read: %s" % (entry, blocked))
+                    continue
+                found = _shard_files_in(folder)
+                if entry == my_folder:
+                    # Mine, wherever it lives. On the write location these were
+                    # already added above; the set at the end collapses the
+                    # duplicate. On any other location they were not, and my own
+                    # contributions there are still mine to read.
+                    paths.extend(found)
+                    per["shards_read"] += len(found)
+                    continue
+                other_folders += 1
+                per["other_user_folders"] += 1
+                if import_others:
+                    paths.extend(found)
+                    per["shards_read"] += len(found)
+                else:
+                    foreign.extend(found)
+                    per["foreign_shards"] += len(found)
+
+        # Memory shards live beside the activity log and not inside it, and are read
+        # by the same tail under the same scope rule: a contributor folder that
+        # resolves outside its location is never read, and import_others_shards=false
+        # means other people's idea files are never opened rather than opened and
+        # then filtered. Same reader, same offsets, one code path -- a second sync
+        # implementation for memories is a second implementation that drifts.
+        mem_root = os.path.join(src["root"], "memories")
+        if mem_root and os.path.isdir(mem_root):
+            for entry in sorted(os.listdir(mem_root)):
+                folder = os.path.join(mem_root, entry)
+                if not os.path.isdir(folder):
+                    continue
+                blocked = _folder_escapes_root(folder, mem_root)
+                if blocked:
+                    notes.append("memory folder %s was not read: %s"
+                                 % (entry, blocked))
+                    continue
+                found = _shard_files_in(folder)
+                if import_others or entry == my_folder:
+                    paths.extend(found)
+                    memory_files += len(found)
+                    per["memory_shards"] += len(found)
+                else:
+                    foreign.extend(found)
+                    per["foreign_shards"] += len(found)
+
+        legacy = _shard_files_in(root)
+        for path in legacy:
+            author = os.path.basename(path).split("__")[0]
+            if import_others or author in (me, my_folder):
+                paths.append(path)
+                per["shards_read"] += 1
             else:
-                foreign.extend(found)
+                foreign.append(path)
+                per["foreign_shards"] += 1
+        per["legacy_flat_shards"] = len(legacy)
+        legacy_total += len(legacy)
+        if legacy:
+            notes.append("%d shard file(s) sit directly in %s rather than in a "
+                         "per-user folder; they are still read, and new shards are "
+                         "written to %s" % (len(legacy), root,
+                                            own_shared or "a per-user folder"))
+        roots_report.append(per)
+
     # The local memory spool is read too, so an idea written during an outage is
     # searchable on this machine before it ever reaches the share.
     spool, _spool_problem = memory_outbox_dir(cfg)
@@ -1858,19 +2071,6 @@ def shard_inventory(cfg):
                 found = _shard_files_in(folder)
                 paths.extend(found)
                 memory_files += len(found)
-
-    legacy = _shard_files_in(root)
-    for path in legacy:
-        author = os.path.basename(path).split("__")[0]
-        if import_others or author in (me, _user_folder_name(me)):
-            paths.append(path)
-        else:
-            foreign.append(path)
-    if legacy:
-        notes.append("%d shard file(s) sit directly in %s rather than in a "
-                     "per-user folder; they are still read, and new shards are "
-                     "written to %s" % (len(legacy), root,
-                                        own_shared or "a per-user folder"))
     for path in set(foreign):
         try:
             foreign_bytes += os.path.getsize(path)
@@ -1886,8 +2086,14 @@ def shard_inventory(cfg):
             "own_private_dir": own_private or "",
             "other_user_folders": other_folders,
             "foreign_bytes": foreign_bytes,
-            "legacy_flat_shards": len(legacy),
-            "shards_dir": root, "notes": notes}
+            "legacy_flat_shards": legacy_total,
+            "shards_dir": shards_dir(cfg),
+            "write_shards_dir": shards_dir(cfg),
+            "read_roots": roots_report,
+            "readable_roots": len([r for r in roots_report if r["readable"]]),
+            "unavailable_roots": len([r for r in roots_report
+                                      if not r["readable"]]),
+            "notes": notes}
 
 
 def list_shards(cfg):
@@ -1929,6 +2135,25 @@ def vanished_shards(conn, cfg=None):
     return gone
 
 
+def _read_roots_brief(inventory) -> list:
+    """Per-location read stats, in the shape every reporting tool shows.
+
+    Kept to one builder because three tools report this and a fourth would drift.
+    The `problem` field is the reason a location contributed nothing, and it has to
+    travel with the zero: without it "that repository is empty" and "that repository
+    is unreachable" are the same line in the output.
+    """
+    return [{"label": r["label"], "root": r["root"],
+             "readable": r["readable"], "problem": r["problem"],
+             "is_write_root": r["is_write_root"],
+             "shards_read": r["shards_read"],
+             "foreign_shards_skipped": r["foreign_shards"],
+             "other_user_folders": r["other_user_folders"],
+             "memory_shards": r["memory_shards"],
+             "legacy_flat_shards": r["legacy_flat_shards"]}
+            for r in inventory["read_roots"]]
+
+
 def shard_scope_report(cfg, conn=None):
     """How this machine reads the shared log, in the shape the tools report it.
 
@@ -1949,6 +2174,10 @@ def shard_scope_report(cfg, conn=None):
         "legacy_flat_shards": inv["legacy_flat_shards"],
         "queued_shards": inv["queued_shards"],
         "queued_records": inv["queued_records"],
+        "write_location": inv["write_shards_dir"],
+        "read_locations": _read_roots_brief(inv),
+        "readable_locations": inv["readable_roots"],
+        "unavailable_locations": inv["unavailable_roots"],
     }
     if conn is not None:
         report["vanished_shards"] = vanished_shards(conn, cfg)
@@ -2282,6 +2511,9 @@ def sync_shards(conn, cfg):
                "memory_shards": inventory["memory_shards"],
                "disabled_memories": 0,
                "outbox": drained,
+               "read_locations": _read_roots_brief(inventory),
+               "readable_locations": inventory["readable_roots"],
+               "unavailable_locations": inventory["unavailable_roots"],
                "foreign_shards_skipped": len(inventory["foreign"])}
     summary["notes"].extend(drained["notes"])
     with _SHARD_TAIL_LOCK:
@@ -4126,14 +4358,16 @@ def resolve_docref_uri(uri: str, cfg):
     sha = str(uri)[len(DOCREF_SCHEME):].strip()
     if not re.match(r"^[0-9a-f]{64}$", sha):
         return None, "document reference is not a sha256: %s" % _clean(sha, 80)
-    root = files_dir(cfg)
-    matches = glob.glob(os.path.join(root, sha[:2], sha + "*")) if root else []
-    if not matches:
-        return None, ("DOC_BYTES_MISSING: the log references %s but no such file "
-                      "exists under %s. The shard arrived without the shared files "
-                      "store, so the summary is all this machine holds of that "
-                      "document." % (sha[:12], root or "an unresolvable share"))
-    return matches[0], None
+    searched = read_files_dirs(cfg)
+    for root in searched:
+        matches = glob.glob(os.path.join(root, sha[:2], sha + "*"))
+        if matches:
+            return matches[0], None
+    return None, ("DOC_BYTES_MISSING: the log references %s but no such file exists "
+                  "under %s. The shard arrived without a shared files store this "
+                  "machine can read, so the summary is all it holds of that "
+                  "document." % (sha[:12], " or ".join(searched)
+                                 or "an unresolvable share"))
 
 
 def summarize_document(text: str, title: str = "", limit: int = 1200):
@@ -5766,6 +6000,12 @@ def rag_health_check(run_multimodal_probe: bool = False) -> str:
                       "enabled": bool(collab(cfg).get("enabled", True)),
                       "shared_root": shared_root(cfg),
                       "shards_dir": shards_dir(cfg),
+                      "write_root": shared_root(cfg),
+                      "read_roots": [{"label": r["label"], "root": r["root"],
+                                      "readable": not r["problem"],
+                                      "problem": r["problem"],
+                                      "is_write_root": r["is_write_root"]}
+                                     for r in read_roots(cfg)],
                       "import_others_shards": bool(
                           collab(cfg).get("import_others_shards", True)),
                       "own_user_folder": shared_user_shards_dir(
@@ -6013,6 +6253,33 @@ def rag_validate_config() -> str:
                         "JSONL. It is the SQLite index that must not live there, "
                         "and it does not (%s)."
                         % (shared_root(cfg), shared_detail, local))
+    roots = read_roots(cfg)
+    for root_entry in roots:
+        if root_entry["problem"]:
+            # Not an error: a location that is offline is a normal Tuesday with a
+            # laptop in a bag. But it must be said here, because the symptom is a
+            # corpus that is quietly smaller than the team thinks it is.
+            warnings.append(
+                "collaboration.read_dirs entry %s (%s) will not be ingested: %s. "
+                "Sync continues against the other locations, so the corpus reads "
+                "smaller than it is until this is fixed."
+                % (root_entry["label"], root_entry["root"], root_entry["problem"]))
+            continue
+        if not root_entry["is_write_root"]:
+            net, detail = path_is_network(root_entry["root"])
+            if net:
+                warnings.append(
+                    "read location %s is a network share (%s). Expected and safe "
+                    "for the same reason as shared_root: it is read as append-only "
+                    "JSONL and never opened as SQLite."
+                    % (root_entry["root"], detail))
+    if co["read_dirs"] and not any(r["is_write_root"] for r in roots):
+        warnings.append(
+            "collaboration.read_dirs does not include collaboration.shared_dir, so "
+            "this machine writes to %s but never reads it back. Contributions it "
+            "publishes stay searchable locally because they were indexed at write "
+            "time, but rag_rebuild_index could not recover them from the log."
+            % shared_root(cfg))
     srv = cfg.get("llama_server", {}) or {}
     host = (srv.get("host") or "127.0.0.1").strip()
     pm = port_mgmt(cfg)
@@ -6047,6 +6314,11 @@ def rag_validate_config() -> str:
         "fingerprint_problem": fp_problem,
         "local_index_dir": local, "local_index_problem": local_problem,
         "shared_root": shared_root(cfg), "shards_dir": shards_dir(cfg),
+        "write_root": shared_root(cfg),
+        "read_roots": [{"label": r["label"], "root": r["root"],
+                        "readable": not r["problem"], "problem": r["problem"],
+                        "is_write_root": r["is_write_root"]}
+                       for r in read_roots(cfg)],
         "identity": identity(cfg), "binary": binary, "binary_source": how,
         "cwd": cwd, "argv": argv, "device": device,
         "command_line": " ".join('"%s"' % a if " " in str(a) else str(a)
@@ -6136,7 +6408,7 @@ def rag_report_store() -> str:
             "last_sync_utc": last_sync_stamp(conn),
             "shard_scope": shard_scope_report(cfg, conn),
             "shards_tailed": [
-                {"shard": _relative_shard(r["path"], shards_dir(cfg)),
+                {"shard": shard_label(cfg, r["path"]),
                  "offset": r["offset"], "last_sync": r["last_sync"]}
                 for r in conn.execute("SELECT * FROM shard ORDER BY last_sync "
                                       "DESC LIMIT 20")]})
@@ -6162,6 +6434,12 @@ def rag_sync_shared(reindex: bool = True) -> str:
     collaboration.import_others_shards, which defaults to reading every user
     folder. The reply carries the scope and the number of shards skipped, so a
     narrowed import is visible in the output rather than implied by silence.
+
+    collaboration.read_dirs makes the shared log a LIST of repositories rather than
+    one directory: every location is tailed into this machine's index, while writes
+    still go to collaboration.shared_dir alone. read_locations reports each source
+    separately, including any that could not be opened, so a share that is offline
+    is not mistaken for a share that is empty.
     """
     cfg, conn, me, failure = _guard()
     if failure:
@@ -6241,6 +6519,9 @@ def rag_sweeper_status() -> str:
             "sync_interval_seconds": collab(cfg).get("sync_interval_seconds"),
             "watch_roots": collab(cfg).get("watch_roots") or [],
             "shared_root": shared_root(cfg),
+            "read_roots": [{"label": r["label"], "root": r["root"],
+                            "readable": not r["problem"], "problem": r["problem"]}
+                           for r in read_roots(cfg)],
             "local_index": local_index_dir(cfg)[0] or "unavailable"}}
         status = sweeper_status(cfg)
         status.pop("last_summary", None)
@@ -6268,6 +6549,11 @@ def rag_share_status() -> str:
     collaboration.import_others_shards off it still lists the folders it declined
     to read, because a contributor count of one means something different when the
     other shards were skipped than when they were empty.
+
+    read_locations breaks the corpus down per configured source, and carries a
+    problem string for any location it could not open. A contributor list that is
+    thin because a share is offline has to be distinguishable from one that is thin
+    because nobody wrote anything.
     """
     cfg, conn, me, failure = _guard()
     if failure:
@@ -6303,7 +6589,7 @@ def rag_share_status() -> str:
                 size = os.path.getsize(path)
             except OSError:
                 continue
-            skipped.append({"shard": _relative_shard(path, shards_dir(cfg)),
+            skipped.append({"shard": shard_label(cfg, path),
                             "bytes": size})
         note = ("unseen_bytes is log this machine has not tailed yet; run "
                 "rag_sync_shared to fold it in")
@@ -6316,6 +6602,10 @@ def rag_share_status() -> str:
                      "contributors" % len(inventory["foreign"]))
         return _json({"ok": True, "me": me, "shared_root": shared_root(cfg),
                       "shards_dir": shards_dir(cfg),
+                      "write_location": inventory["write_shards_dir"],
+                      "read_locations": _read_roots_brief(inventory),
+                      "readable_locations": inventory["readable_roots"],
+                      "unavailable_locations": inventory["unavailable_roots"],
                       "own_user_folder": inventory["own_shared_dir"],
                       "import_others_shards": inventory["import_others_shards"],
                       "collaboration_enabled": bool(
@@ -6740,11 +7030,26 @@ def rag_clear_store(confirm: str = "", local_only: bool = True) -> str:
             own_shared, _sp = shared_user_shards_dir(cfg, me)
             own_private, _pp = private_user_shards_dir(cfg, me)
             roots = [os.path.realpath(p) for p in (own_shared, own_private) if p]
+            # My own folder in EVERY read location, not just the write one. A
+            # contribution I published into a second repository is still mine, and
+            # an erase that quietly left those behind would report a cleared store
+            # that was never cleared. Other people's folders stay untouchable: this
+            # widens what counts as mine, never what counts as deletable-by-default.
+            flats = set()
+            for src in read_roots(cfg):
+                if src["problem"]:
+                    continue
+                roots.append(os.path.realpath(
+                    os.path.join(src["root"], "shards", _user_folder_name(me))))
+                flats.add(os.path.realpath(
+                    os.path.join(src["root"], "shards")))
             flat = os.path.realpath(shards_dir(cfg)) if shards_dir(cfg) else ""
+            if flat:
+                flats.add(flat)
             for path in list_shards(cfg):
                 real = os.path.realpath(path)
                 mine = any(_within(root, real) for root in roots)
-                if not mine and flat and os.path.dirname(real) == flat:
+                if not mine and os.path.dirname(real) in flats:
                     mine = os.path.basename(path).split("__")[0] in (
                         me, _user_folder_name(me))
                 if not mine:
@@ -8700,9 +9005,13 @@ def rag_scan_store_for_phi(scope: str = "all", include_memories: bool = True,
         # machine has not indexed would be invisible to a table-only scan.
         mem_problems, mem_flagged, mem_total = [], [], 0
         if _bool_arg(include_memories):
-            base = memories_dir(cfg)
-            if base and os.path.isdir(base):
-                for path in sorted(glob.glob(os.path.join(base, "*", "*.jsonl"))):
+            targets = []
+            for base in read_memories_dirs(cfg):
+                if os.path.isdir(base):
+                    targets.extend((p, base) for p in
+                                   glob.glob(os.path.join(base, "*", "*.jsonl")))
+            if targets:
+                for path, base in sorted(targets):
                     mem_total += 1
                     try:
                         with io.open(path, encoding="utf-8") as handle:

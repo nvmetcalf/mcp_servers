@@ -192,6 +192,12 @@ injection legitimately contains injection text.
 
 - `read_scope=all` + `import_others_shards=true` + `sync_on_read=true` are defaults;
   a search already covers every contributor's shards without a flag.
+- `collaboration.read_dirs` widens the READ side to a list of repositories while
+  `shared_dir` stays the one write target. When a contribution is missing, check
+  `read_locations` in `rag_share_status` first: a location reports a `problem` when
+  it could not be opened, which is the difference between "nobody wrote it" and
+  "that share is offline". Note the key is `read_dirs` — `read_root`/`shared_root`
+  are not read by anything and a wrong key silently does nothing.
 - `rag_clear_store` with `local_only=true` clears the SQLite index but the
   append-only log survives, so the next `rag_sync_shared` rebuilds everything.
   That is the difference between "my index is broken" and "the corpus is wrong".

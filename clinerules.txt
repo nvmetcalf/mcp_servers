@@ -476,6 +476,15 @@ it. Reading is already wide by default (`read_scope=all`,
 every contributor's shards without a flag. Compounding is entirely a matter of you
 making the two calls below.
 
+- **Reads are a list; writes are not.** `collaboration.read_dirs` names every shared
+  repository this machine ingests from, while `collaboration.shared_dir` stays the
+  single place it deposits to. When a contribution looks missing, read
+  `read_locations` from `rag_share_status` before concluding the corpus is thin: a
+  location that could not be opened carries a `problem`, and a sync continues
+  against the remaining ones instead of failing. The key is exactly `read_dirs` -- a
+  near-miss such as `read_root` binds nothing and reads indistinguishably from an
+  empty corpus.
+
 - **Search at the start of a task**, not when you are stuck. Before working in an
   area this corpus covers, call `rag_search_hybrid` with the problem stated in one
   sentence. A note already in the corpus is a conclusion someone else paid for;
