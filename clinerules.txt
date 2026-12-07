@@ -206,8 +206,20 @@ Everything disposable lives in `_scratch/`. Nothing outside it is disposable.
   well as for `import` of it, and treat a hit in a runner as proof it is kept.
 - Do not sweep `.bak`, `.damaged`, or apparently leftover files as the closing
   step of a cleanup. They are occasionally the only copy of something with no
-  recovery path: this project has no git repo, no editor local history and no
-  shadow copies, and `os.remove` does not go through the recycle bin.
+  recovery path. This project *is* a git repo with a public GitHub remote, and
+  the rule survives it, because git recovers only what was committed: an
+  unstaged edit to a tracked file, anything untracked, and everything under
+  `_scratch/` (ignored at `.gitignore:13`) have no git recovery path at all.
+- Nor is there a second copy anywhere. There is no editor local history to
+  fall back on -- the default VS Code store, `%APPDATA%\Code\User\History`,
+  does not exist on this machine -- and the workspace lives on an SMB share
+  (`\\blackwall\Public` mapped to `Z:`), where a delete never reaches the
+  client Recycle Bin, which `os.remove` bypasses even on a local disk.
+- This file claimed "this project has no git repo" until 2026-12-06, and it
+  was wrong in the specific way that matters: a reader repeats a rules file to
+  a user as fact. Verify the load-bearing claims here before citing them
+  (`Test-Path .git`, `git remote -v`, `git check-ignore -v <path>`), and fix
+  the file when a check contradicts it rather than working around it silently.
 - When a cleanup is approved, prefer a dry run that prints the delete list, read
   it, and confirm the count before running it. Approving "clean the scratch
   files" is not consent to an unreviewed list.
