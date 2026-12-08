@@ -25,6 +25,7 @@ Nothing here reaches the network beyond loopback.
 import json
 import os
 import sys
+import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -259,13 +260,55 @@ def selftest() -> str:
     # JSON produces, and treating it as enabled would open a remote path by typo.
     if _rag_config.is_remote(one({"enabled": "false"}), "embed"):
         raise AssertionError('enabled:"false" was treated as enabled')
+    # The projector is a LAUNCH flag, so which machine needs the file depends on which
+    # machine launches the server. Both ways this used to be wrong are pinned here: a
+    # missing LOCAL file was reported on a remote role that never reads it, and a bare
+    # model name in mmproj_override -- which resolves against workspace_root to a
+    # nonexistent path, and is consulted BEFORE the profile's own mmproj -- passed with
+    # no warning at all while silently disabling the projector.
+    with tempfile.TemporaryDirectory() as tmp:
+        good = os.path.join(tmp, "mmproj-good.gguf")
+        with open(good, "wb") as handle:
+            handle.write(b"GGUF")
+        absent = os.path.join(tmp, "absent.gguf")
+        prof_ok = {"mmproj": good}
+
+        def mm(override=None, enabled=True):
+            cfg = {"models": {"active": "p"}, "multimodal": {"enabled": enabled}}
+            if override is not None:
+                cfg["multimodal"]["mmproj_override"] = override
+            return cfg
+
+        if _rag_config.mmproj_advice(mm(), prof_ok, False):
+            raise AssertionError("a valid local projector produced a warning")
+        shadowed = _rag_config.mmproj_advice(mm("mmproj-bare-name"), prof_ok, False)
+        if "mmproj_override" not in shadowed or good not in shadowed:
+            raise AssertionError("an override that shadows a working profile path did "
+                                 "not name both the key and the file it buried: %r"
+                                 % shadowed)
+        missing = _rag_config.mmproj_advice(mm(), {"mmproj": absent}, False)
+        if "missing" not in missing or "models.profiles" not in missing:
+            raise AssertionError("a missing local projector did not name the key to "
+                                 "fix: %r" % missing)
+        remote_note = _rag_config.mmproj_advice(mm(), {"mmproj": absent}, True)
+        if "missing" in remote_note:
+            raise AssertionError("a remote embed role was told a local file is "
+                                 "missing, which it never reads: %r" % remote_note)
+        if "run_multimodal_probe" not in remote_note:
+            raise AssertionError("the remote case gave no way to actually verify "
+                                 "media support: %r" % remote_note)
+        if _rag_config.mmproj_advice(mm(enabled=False), prof_ok, False):
+            raise AssertionError("multimodal disabled still warned about a projector")
+
     return ("%d malformed remote endpoints refused; base_url normalised; cleartext "
             "refused by default and accepted only under allow_insecure_remote, which "
             "must be exactly true and moves its sibling checks to warnings; a pasted "
             "endpoint path stripped while a proxy prefix survives; unauthenticated "
             "off-loopback an error while loopback is only a warning; verify_tls false "
             "on https an error; a missing dimension an error; the token kept out of "
-            "the report" % refused)
+            "the report; an mmproj override that shadows a working path caught, and a "
+            "local projector file no longer demanded of a machine that runs no "
+            "embedder" % refused)
 
 
 def main() -> int:

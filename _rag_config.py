@@ -552,6 +552,70 @@ def remote_problems(cfg):
     return errors, warnings
 
 
+def effective_mmproj(cfg, prof):
+    """The projector path that will actually be used, and the key that named it.
+
+    ``multimodal.mmproj_override`` wins over the active profile's ``mmproj`` whenever
+    both are set. That precedence is what makes a wrong override so quiet: it hides a
+    path that works, so the projector stops loading while the config still points at a
+    real file. Returning the source key is the point -- a warning that names the file
+    but not the key that named it sends the operator to edit the wrong line.
+    """
+    mm = cfg.get("multimodal", {}) or {}
+    override = str(mm.get("mmproj_override") or "").strip()
+    prof_mm = str((prof or {}).get("mmproj") or "").strip()
+    if override:
+        return resolve(cfg, override), "multimodal.mmproj_override"
+    if prof_mm:
+        active = str((cfg.get("models", {}) or {}).get("active") or "?")
+        return resolve(cfg, prof_mm), "models.profiles.%s.mmproj" % active
+    return "", ""
+
+
+def mmproj_advice(cfg, prof, embed_is_remote):
+    """One line on what the mmproj config will really do, or "" when there is nothing to say.
+
+    The projector is a llama-server LAUNCH flag, so the machine that needs the file is
+    the machine that launches the server -- not necessarily this one. Asking "does this
+    path exist" without first asking that produced a warning that was both true and
+    useless: on a remote embed role the local path is never read, and the operator went
+    looking for a file that could not have changed anything.
+
+    The second branch is the failure that started this. A bare model name in
+    ``mmproj_override`` resolves against ``paths.workspace_root`` to something with no
+    directory and no extension, so it is not a file -- and because the override is
+    consulted first, it also buries the profile's correct path. The old validator
+    checked only the profile's path, so the whole mistake passed with no warning at all.
+    """
+    if not (cfg.get("multimodal", {}) or {}).get("enabled"):
+        return ""
+    path, key = effective_mmproj(cfg, prof)
+    if not path:
+        return ""
+    if embed_is_remote:
+        return ("multimodal.enabled is true and the embed role is served from another "
+                "machine, so --mmproj is THAT server's launch decision and %s (from %s) "
+                "is never read on this one. Confirm media is consumed rather than "
+                "advertised with rag_health_check(run_multimodal_probe=true)"
+                % (path, key))
+    if os.path.isfile(path):
+        return ""
+    shadow = ""
+    if key == "multimodal.mmproj_override":
+        prof_mm = str((prof or {}).get("mmproj") or "").strip()
+        prof_path = resolve(cfg, prof_mm) if prof_mm else ""
+        if prof_path and os.path.isfile(prof_path):
+            shadow = (" It also shadows %s, which does exist -- the projector you "
+                      "already have is being ignored." % prof_path)
+        fix = (' Set multimodal.mmproj_override to a full path ending in .gguf, or to '
+               '"" to fall back to the active profile\'s mmproj.')
+    else:
+        fix = (" Place the file there, or point models.profiles.<active>.mmproj at it.")
+    return ("mmproj configured but missing: %s (from %s). multimodal.enabled is true, "
+            "so --mmproj will be omitted and no vision/audio encoder will load.%s%s"
+            % (path, key, shadow, fix))
+
+
 def validate(cfg):
     """Return (errors, warnings). Anything that would make the pipeline quietly
     wrong is an error; anything merely inadvisable is a warning."""
@@ -607,9 +671,9 @@ def validate(cfg):
                     errors.append("prefixes.%s must contain {text}" % field)
             if "{title}" not in pre.get("document", ""):
                 warnings.append("prefixes.document has no {title} placeholder")
-        mmproj = resolve(cfg, prof.get("mmproj") or "")
-        if mmproj and not os.path.isfile(mmproj):
-            warnings.append("mmproj configured but missing: %s" % mmproj)
+        note = mmproj_advice(cfg, prof, remote["embed"])
+        if note:
+            warnings.append(note)
         if cfg.get("multimodal", {}).get("enabled") and not prof.get("supports_multimodal"):
             errors.append("multimodal.enabled is true but profile %s records "
                           "supports_multimodal false -- measure it with "

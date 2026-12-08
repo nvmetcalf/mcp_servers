@@ -241,7 +241,7 @@
     "_status": "PROVEN ON b12651. Media IS consumed, but through exactly one payload shape: POST /v1/embeddings with {\"input\": [{\"content\": [ {type: image_url | input_audio | text, ...} ]}]}. The parts must sit in an OBJECT under content, inside a one-element input list. Two-different-images control: cosine(image1,image2)=0.964429, cosine(audio1,audio2)=0.976153, n_tokens 85-88 with an image against 5-6 text only. Zero-shot text-to-image retrieval ranked correctly. Shapes that fail SILENTLY: /embedding with an images[] array accepts the request and drops the media. /v1/embeddings with parts as direct elements of input returns 400. --jinja makes no difference.",
     "enabled": true,
     "mmproj_override": "",
-    "_mmproj_override_note": "Empty uses the active profile's mmproj. Set to '' explicitly to run text-only against a model that has a projector on disk.",
+    "_mmproj_override_note": "Empty uses the active profile's mmproj. It is NOT a text-only switch: --mmproj is emitted or omitted by multimodal.enabled, so set that false to run text-only against a model that has a projector on disk. A non-empty value must be a full path to a .gguf -- it resolves against paths.workspace_root, so a bare model name resolves to a nonexistent file AND shadows the profile's mmproj, which is consulted only when the override is empty. rag_validate_config warns when the resolved path is not a file, naming which key supplied it.",
     "image_min_tokens": 256,
     "image_max_tokens": 1024,
     "_image_tokens_note": "The server caps image_max_tokens at roughly half of ubatch and logs the reduction. Set ubatch_size first or this value is silently lowered.",

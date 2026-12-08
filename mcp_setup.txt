@@ -441,6 +441,19 @@ as three settings rather than as one "is RAG on" switch:
 Pointing a role at another machine replaces the local llama-server for that
 role. It never runs both.
 
+Multimodal input follows the same rule, and this is the part that gets assumed
+wrong. The projector (mmproj-*.gguf) is loaded by the llama-server PROCESS that
+answers /embedding, so when embed points at another machine the projector has to
+sit on THAT host and be passed there as --mmproj. Nothing under multimodal in this
+config changes what a remote endpoint is able to do. rag_validate_config says which
+machine owns the file, and rag_health_check(run_multimodal_probe=true) -- which
+embeds a real PNG and compares the vectors -- is the only proof that media is
+consumed rather than advertised. multimodal.mmproj_override, if you set it, must be
+a full path to a .gguf: it wins over the profile's mmproj and resolves against
+paths.workspace_root, so a bare model name points at nothing and silently drops
+--mmproj from the launch; the validator warns and names the key that supplied the
+path. Text-only is multimodal.enabled false, not an empty override.
+
 base_url is an address, not a full path: scheme, host and port only.
 
     "embed": { "enabled": true, "base_url": "http://gpu-box:8081" }

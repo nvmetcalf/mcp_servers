@@ -790,6 +790,15 @@ rag_health_check               # must report answering: true
 rag_validate_config            # prints the exact llama-server command line
 ```
 
+Multimodal input is a second, optional weight — the `mmproj` projector — and it is a
+**launch flag on whichever llama-server answers `/embedding`**, not a client setting.
+If `remote_endpoints.embed` points elsewhere, the projector belongs on that host and
+a local copy changes nothing; `rag_validate_config` names the machine that owns the
+decision, and `rag_health_check(run_multimodal_probe=true)` is what proves media is
+consumed rather than merely advertised. Flipping `multimodal.enabled` changes the
+store's fingerprint, so rebuild the index after it. Details in
+[`sentence_transform_model/README.md`](sentence_transform_model/README.md).
+
 `rag_config.json` controls where the corpus lives. Two keys matter when you
 start:
 
