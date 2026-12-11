@@ -311,6 +311,37 @@ def _identifier_keys(text) -> set:
     return keys
 
 
+# Built-in output defaults. Each is what this server used before tool_outputs
+# existed in rag_config.json, and what an empty tool_outputs key still means.
+# An explicit output_dir argument always wins over both.
+DEFAULT_PDF_LIBRARY = "./research_pdfs"
+DEFAULT_PROCESSED = "./processed_research"
+DEFAULT_FIGURES = "./extracted_figures"
+DEFAULT_TABLES = "./extracted_tables"
+
+
+def _configured_output(key, requested, built_in_default):
+    """Where a tool writes: explicit argument first, then tool_outputs.<key>
+    from rag_config.json, then this server's built-in default.
+
+    Guarded function-local import: rag_config.json belongs to rag-tools and
+    this server must boot without it, so a missing or broken config falls back
+    to exactly the path this server used before the key existed. A relative
+    configured value resolves against paths.workspace_root, NOT the process
+    working directory -- which is the point: the built-in defaults are
+    CWD-relative and scatter when a client launches the server from elsewhere.
+    """
+    text = (requested or "").strip()
+    if text:
+        return text
+    try:
+        import _rag_config
+        return _rag_config.configured_path("tool_outputs." + key,
+                                           built_in_default)
+    except Exception:  # noqa: BLE001 - rag config is optional here; the built-in fallback is the point
+        return built_in_default
+
+
 def _library_dirs(output_dir, extra_dirs):
     """Resolve the directories to search, including the PAPER_LIBRARY_DIR env."""
     candidates = [output_dir] + list(extra_dirs or [])
@@ -467,7 +498,7 @@ def local_paper_matches(identifier, dirs, verify_hashes=True, limit=4000):
     return matches, dirs
 
 
-def local_library_status(identifier, output_dir="./research_pdfs",
+def local_library_status(identifier, output_dir="",
                          verify_hashes=True):
     """
     A compact local-first answer, for other servers to ask before they fetch.
@@ -478,6 +509,8 @@ def local_library_status(identifier, output_dir="./research_pdfs",
     the identifier carries nothing to match on -- a bare title has no local key --
     which is different from "searched and found nothing".
     """
+    output_dir = _configured_output("pdf_library", output_dir,
+                                    DEFAULT_PDF_LIBRARY)
     if not _identifier_keys(identifier):
         return None
     dirs = _library_dirs(output_dir, [])
@@ -506,7 +539,7 @@ def local_library_status(identifier, output_dir="./research_pdfs",
 
 
 @mcp.tool()
-def find_local_paper(identifier: str, output_dir: str = "./research_pdfs",
+def find_local_paper(identifier: str, output_dir: str = "",
                      extra_dirs_json: str = "[]",
                      verify_hashes: bool = True) -> str:
     """
@@ -528,7 +561,12 @@ def find_local_paper(identifier: str, output_dir: str = "./research_pdfs",
 
     Set PAPER_LIBRARY_DIR (path-separator separated) to search a read-only corpus
     beyond the download directory.
+
+    output_dir empty (the default) uses tool_outputs.pdf_library from
+    rag_config.json when set, else ./research_pdfs.
     """
+    output_dir = _configured_output("pdf_library", output_dir,
+                                    DEFAULT_PDF_LIBRARY)
     identifier = (identifier or "").strip()
     if not identifier:
         return _error("identifier is empty. Pass a DOI, an arXiv id, a URL or a "
@@ -588,7 +626,7 @@ def find_local_paper(identifier: str, output_dir: str = "./research_pdfs",
 
 
 @mcp.tool()
-def download_paper_pdf(url: str, output_dir: str = "./research_pdfs",
+def download_paper_pdf(url: str, output_dir: str = "",
                        filename: str = "", timeout_seconds: int = 120,
                        force_refetch: bool = False,
                        keep_rejected_payload: bool = False,
@@ -618,7 +656,12 @@ def download_paper_pdf(url: str, output_dir: str = "./research_pdfs",
     its body, and to report declared against received so a silent truncation is
     visible. It is never the limit: a chunked response declares nothing, a peer can
     declare anything, and the enforced cap counts bytes that actually arrive.
+
+    output_dir empty (the default) uses tool_outputs.pdf_library from
+    rag_config.json when set, else ./research_pdfs.
     """
+    output_dir = _configured_output("pdf_library", output_dir,
+                                    DEFAULT_PDF_LIBRARY)
     if not url or not re.match(r"^https?://", url, re.I):
         return _error(f"url must be an absolute http(s) URL, got {url!r}. "
                       "A file already on disk goes straight to "
@@ -1169,7 +1212,7 @@ def _dense_length(text: str) -> int:
 
 @mcp.tool()
 def extract_paper_text_anchored(pdf_path: str,
-                                output_dir: str = "./processed_research",
+                                output_dir: str = "",
                                 page_start: int = 1, page_end: int = 0,
                                 drop_running_furniture: bool = True,
                                 dehyphenate: bool = True) -> str:
@@ -1185,7 +1228,12 @@ def extract_paper_text_anchored(pdf_path: str,
     (the same text with anchors inline). The result carries an exact character
     accounting identity -- characters_in equals characters_out plus dropped plus
     hyphens removed -- so silent text loss fails the check instead of hiding.
+
+    output_dir empty (the default) uses tool_outputs.processed_research from
+    rag_config.json when set, else ./processed_research.
     """
+    output_dir = _configured_output("processed_research", output_dir,
+                                    DEFAULT_PROCESSED)
     expanded = os.path.abspath(os.path.expanduser(pdf_path))
     doc, problem = _open_pdf(expanded)
     if doc is None:
@@ -1477,7 +1525,7 @@ def _merge_rects(rects, gap: float = 4.0):
 
 @mcp.tool()
 def extract_paper_figures(pdf_path: str,
-                          output_dir: str = "./extracted_figures",
+                          output_dir: str = "",
                           page_number: int = 0, zoom: float = 2.0,
                           min_cluster_area: int = 1200,
                           link_captions: bool = True) -> str:
@@ -1494,7 +1542,12 @@ def extract_paper_figures(pdf_path: str,
     Every figure reports its source (raster, vector or mixed), bbox, area, the
     caption found near it and a confidence in that match. A crop covering most
     of the page is flagged as a probable full-page scan, not a figure.
+
+    output_dir empty (the default) uses tool_outputs.extracted_figures from
+    rag_config.json when set, else ./extracted_figures.
     """
+    output_dir = _configured_output("extracted_figures", output_dir,
+                                    DEFAULT_FIGURES)
     expanded = os.path.abspath(os.path.expanduser(pdf_path))
     doc, problem = _open_pdf(expanded)
     if doc is None:
@@ -1704,7 +1757,7 @@ def _as_float(raw):
 
 
 @mcp.tool()
-def extract_paper_tables(pdf_path: str, output_dir: str = "./extracted_tables",
+def extract_paper_tables(pdf_path: str, output_dir: str = "",
                          page_start: int = 1, page_end: int = 0,
                          min_rows: int = 2, min_columns: int = 2,
                          write_csv: bool = True) -> str:
@@ -1719,7 +1772,12 @@ def extract_paper_tables(pdf_path: str, output_dir: str = "./extracted_tables",
 
     Writes one CSV per table when write_csv=True. Zero tables is reported as
     table_count 0 with the reason, never as a quiet empty success.
+
+    output_dir empty (the default) uses tool_outputs.extracted_tables from
+    rag_config.json when set, else ./extracted_tables.
     """
+    output_dir = _configured_output("extracted_tables", output_dir,
+                                    DEFAULT_TABLES)
     expanded = os.path.abspath(os.path.expanduser(pdf_path))
     doc, problem = _open_pdf(expanded)
     if doc is None:

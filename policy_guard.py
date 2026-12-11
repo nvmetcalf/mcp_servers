@@ -256,11 +256,26 @@ def ledger_path():
 
 
 def key_path():
-    """Where the signing key lives. MCP_POLICY_KEY overrides it (test seam)."""
+    """Where the signing key lives.
+
+    Precedence: MCP_POLICY_KEY first (test seam, honoured before the config is
+    read so a test cannot be silently overridden by whatever rag_config.json
+    says), then security.policy_guard.key_path in rag_config.json, then
+    ~/.mcp_policy_key.key -- the location every machine used before the config
+    key existed, and what an empty or absent key still means. The config read
+    is guarded the way policy_dir() guards its own: a checkout with no rag
+    config must still enforce, and must still boot.
+    """
     override = (os.environ.get("MCP_POLICY_KEY") or "").strip()
     if override:
         return override
-    return os.path.join(os.path.expanduser("~"), ".mcp_policy_key.key")
+    default = os.path.join(os.path.expanduser("~"), ".mcp_policy_key.key")
+    try:
+        import _rag_config
+        return _rag_config.configured_path("security.policy_guard.key_path",
+                                           default)
+    except Exception:  # noqa: BLE001 - rag config is optional here; the default key location still enforces
+        return default
 
 
 

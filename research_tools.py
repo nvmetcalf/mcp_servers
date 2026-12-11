@@ -225,9 +225,34 @@ def _pdf_bytes_to_text(raw_bytes: bytes) -> str:
     return "\n\n".join(blocks)
 
 
+DEFAULT_PROCESSED = "./processed_research"
+
+
+def _configured_output(key, requested, built_in_default):
+    """Where a tool writes: explicit argument first, then tool_outputs.<key>
+    from rag_config.json, then this server's built-in default.
+
+    Guarded function-local import: rag_config.json belongs to rag-tools and
+    this server must boot without it, so a missing or broken config falls back
+    to exactly the path used before the key existed. A relative configured
+    value resolves against paths.workspace_root, NOT the process working
+    directory -- the built-in default is CWD-relative and scatters when a
+    client launches the server from elsewhere.
+    """
+    text = (requested or "").strip()
+    if text:
+        return text
+    try:
+        import _rag_config
+        return _rag_config.configured_path("tool_outputs." + key,
+                                           built_in_default)
+    except Exception:  # noqa: BLE001 - rag config is optional here; the built-in fallback is the point
+        return built_in_default
+
+
 @mcp.tool()
 def parse_academic_paper(
-    pdf_path: str, output_dir: str = "./processed_research"
+    pdf_path: str, output_dir: str = ""
 ) -> str:
     """
     Extract reading-order text from a local academic PDF into a Markdown file.
@@ -235,7 +260,12 @@ def parse_academic_paper(
     Handles multi-column layout, de-hyphenates wrapped words, drops bare page
     numbers, and normalises TeX math into $...$ / $$...$$. Returns the absolute
     path of the written Markdown, which you should then read in line slices.
+
+    output_dir empty (the default) uses tool_outputs.processed_research from
+    rag_config.json when set, else ./processed_research.
     """
+    output_dir = _configured_output("processed_research", output_dir,
+                                    DEFAULT_PROCESSED)
     expanded_path = os.path.abspath(os.path.expanduser(pdf_path))
     if not os.path.isfile(expanded_path):
         return _error(f"target file not found: '{expanded_path}'")

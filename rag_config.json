@@ -420,7 +420,34 @@
       "_rules_off_note": "The only way to relax a rule, and it lives here rather than in a call argument on purpose: a per-call override is the argument passed once because a call was inconvenient, and then forever. Disabling a rule id here leaves the decision on disk. Run rag_scan_store_for_phi afterwards to see what the disabled rule had been catching. Rule ids: phi_guard.rule_ids('both').",
       "_preflight_note": "rag_check_deidentification runs the same rules against a draft and reports which Safe Harbor categories are still present, so a note can be cleaned before it is submitted rather than discovered at the refusal."
     },
+    "policy_guard": {
+      "_note": "Where the policy ledger's signing key lives. Empty (the default) means ~/.mcp_policy_key.key, which is what every machine used before this key existed. The MCP_POLICY_KEY environment variable still wins over both -- it is the test seam and is honoured before the config is read so a test cannot be silently overridden by whatever this file says. Read by policy_guard.key_path().",
+      "key_path": ""
+    },
+    "archive_credentials": {
+      "_note": "Where imaging-archives keeps its decryption key and the two credential vaults. Empty (the default) means ~/.xnat_key.key, ~/.mcp_xnat_vault.enc and ~/.mcp_loni_vault.enc, the locations every machine used before these keys existed. Set absolute paths to move them onto an encrypted volume, or aside to relocate. Read by imaging_archives.key_path()/xnat_vault_path()/loni_vault_path(), and reported by report_environment_capabilities through the same resolver, so the report cannot drift from what the server actually opens. These stay credential material: security.deny_globs refuses to index *.key and *.enc wherever they live, and making a path configurable does not make it indexable.",
+      "key_path": "",
+      "xnat_vault": "",
+      "loni_vault": ""
+    },
     "_never_store_note": "Enforced, and stated precisely because the literal reading is impossible: the store exists to persist model output, in the form of embedding vectors. What this governs is PROVENANCE. Every answer rag_answer's generator produces is hashed into a generated_output ledger that holds a sha256 and metadata and deliberately no text column, and any write whose body is byte-identical to a recorded answer is refused with MODEL_OUTPUT_NOT_INDEXABLE at both publish chokepoints, before the outbox. Without it a generated answer can be indexed as a note, returned by the next query as a sourced passage, and cited as evidence for the very claim it was invented from -- a loop that gets more confident every time it runs. Exact hash only: a paraphrase is not refused, and bodies under 32 characters are not compared. Defaults to true when the key is absent."
+  },
+  "tool_outputs": {
+    "_note": "Default output locations for the file-producing tools on the other servers. Every key is EMPTY by default, which means the tool's own built-in default -- adding this block changes nothing until a value is set. A configured value resolves like every path in this file: ~ and %VAR% expand, and a RELATIVE value hangs off paths.workspace_root, NOT off the process working directory (the built-in defaults are CWD-relative, which is why they scatter when a client launches the server from elsewhere -- setting a value here is also how you stop that). Read through _rag_config.configured_path() by paper_ingest, research_tools, latex_tools and graphics_assets; each server imports _rag_config inside the call, guarded, so a checkout with no rag config keeps its own defaults.",
+    "pdf_library": "",
+    "_pdf_library_note": "paper_ingest download_paper_pdf / find_local_paper / local_library_status. Built-in default: ./research_pdfs",
+    "processed_research": "",
+    "_processed_research_note": "paper_ingest extract_paper_text_anchored and research_tools parse_academic_paper. Built-in default: ./processed_research",
+    "extracted_figures": "",
+    "_extracted_figures_note": "paper_ingest extract_paper_figures. Built-in default: ./extracted_figures",
+    "extracted_tables": "",
+    "_extracted_tables_note": "paper_ingest extract_paper_tables. Built-in default: ./extracted_tables",
+    "latex_build": "",
+    "_latex_build_note": "latex_tools validate_and_compile_latex. Built-in default: ./latex_build",
+    "equation_png": "",
+    "_equation_png_note": "latex_tools render_latex_equation_to_png. Built-in default: ./equation.png",
+    "noise_png": "",
+    "_noise_png_note": "graphics_assets synthesize_procedural_noise_texture. Built-in default: noise_map.png"
   },
   "logging": {
     "server_log_file": "rag_store/logs/llama-server.log"

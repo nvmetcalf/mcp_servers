@@ -760,14 +760,42 @@ def _write_grayscale_png(path: str, grid: np.ndarray) -> None:
         handle.write(chunk(b"IEND", b""))
 
 
+DEFAULT_NOISE_PNG = "noise_map.png"
+
+
+def _configured_output(key, requested, built_in_default):
+    """Where a tool writes: explicit argument first, then tool_outputs.<key>
+    from rag_config.json, then this server's built-in default.
+
+    Guarded function-local import: rag_config.json belongs to rag-tools and
+    this server must boot without it, so a missing or broken config falls back
+    to exactly the path used before the key existed. A relative configured
+    value resolves against paths.workspace_root, NOT the process working
+    directory -- the built-in default is CWD-relative and scatters when a
+    client launches the server from elsewhere.
+    """
+    text = (requested or "").strip()
+    if text:
+        return text
+    try:
+        import _rag_config
+        return _rag_config.configured_path("tool_outputs." + key,
+                                           built_in_default)
+    except Exception:  # noqa: BLE001 - rag config is optional here; the built-in fallback is the point
+        return built_in_default
+
+
 @mcp.tool()
 def synthesize_procedural_noise_texture(
     width: int, height: int, octaves: int = 4, persistence: float = 0.5,
     lacunarity: float = 2.0, base_frequency: float = 4.0,
-    seed: int = 1337, output_path: str = "noise_map.png",
+    seed: int = 1337, output_path: str = "",
 ) -> str:
     """
     Write a deterministic fBm value-noise map to disk (PNG, NPY, CSV or JSON).
+
+    output_path empty (the default) uses tool_outputs.noise_png from
+    rag_config.json when set, else noise_map.png.
 
     The original claimed "deterministic" while calling
     np.random.seed(int(time.time()) % 10000) -- different output every run, and
@@ -782,6 +810,8 @@ def synthesize_procedural_noise_texture(
     when it is not, so a heightmap never fails just because an imaging library
     is missing.
     """
+    output_path = _configured_output("noise_png", output_path,
+                                     DEFAULT_NOISE_PNG)
     try:
         width, height = int(width), int(height)
         octaves = int(octaves)

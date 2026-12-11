@@ -1,6 +1,6 @@
 {
   "system_metadata": {
-    "generated_utc": "2026-12-07T01:08:53Z",
+    "generated_utc": "2026-12-11T16:20:15Z",
     "generated_by": "_generate_registry.py (live stdio tools/list per server)",
     "note": "Every entry here is read back from a registered FastMCP tool. Regenerate after editing any server file; do not hand-edit.",
     "sdk_import": "from mcp.server.mcpserver import MCPServer",
@@ -72,7 +72,7 @@
           "side_effects": "network"
         },
         "parse_academic_paper": {
-          "description": "Extract reading-order text from a local academic PDF into a Markdown file.\n\nHandles multi-column layout, de-hyphenates wrapped words, drops bare page\nnumbers, and normalises TeX math into $...$ / $$...$$. Returns the absolute\npath of the written Markdown, which you should then read in line slices.",
+          "description": "Extract reading-order text from a local academic PDF into a Markdown file.\n\nHandles multi-column layout, de-hyphenates wrapped words, drops bare page\nnumbers, and normalises TeX math into $...$ / $$...$$. Returns the absolute\npath of the written Markdown, which you should then read in line slices.\n\noutput_dir empty (the default) uses tool_outputs.processed_research from\nrag_config.json when set, else ./processed_research.",
           "required_parameters": [
             "pdf_path"
           ],
@@ -80,7 +80,7 @@
             "output_dir": {
               "type": "string",
               "description": "",
-              "default": "./processed_research"
+              "default": ""
             },
             "pdf_path": {
               "type": "string",
@@ -185,7 +185,7 @@
           "side_effects": "network"
         },
         "render_latex_equation_to_png": {
-          "description": "Render a math expression to a transparent PNG via matplotlib mathtext.\n\nGood for eyeballing an equation or dropping into slides. Note this is\nmatplotlib's mathtext, not a full TeX engine: \\frac, \\sum, \\int, matrices\nand Greek letters work, but LaTeX packages, \\begin{align} and \\text{} with\narbitrary content do not. For those, compile a document with\nvalidate_and_compile_latex.",
+          "description": "Render a math expression to a transparent PNG via matplotlib mathtext.\n\nGood for eyeballing an equation or dropping into slides. Note this is\nmatplotlib's mathtext, not a full TeX engine: \\frac, \\sum, \\int, matrices\nand Greek letters work, but LaTeX packages, \\begin{align} and \\text{} with\narbitrary content do not. For those, compile a document with\nvalidate_and_compile_latex.\n\noutput_path empty (the default) uses tool_outputs.equation_png from\nrag_config.json when set, else ./equation.png.",
           "required_parameters": [
             "equation_latex"
           ],
@@ -208,13 +208,13 @@
             "output_path": {
               "type": "string",
               "description": "",
-              "default": "./equation.png"
+              "default": ""
             }
           },
           "side_effects": "filesystem_write"
         },
         "validate_and_compile_latex": {
-          "description": "Compile a full LaTeX document and return the real errors from the log file.\n\nengine must be pdflatex, xelatex or lualatex. Returns the PDF path on\nsuccess; on failure returns up to 15 '!' error lines with the following\ncontext line, plus \"LaTeX Warning\" / \"Undefined control sequence\" hits.\nRun it twice if you have cross-references or a bibliography.",
+          "description": "Compile a full LaTeX document and return the real errors from the log file.\n\nengine must be pdflatex, xelatex or lualatex. Returns the PDF path on\nsuccess; on failure returns up to 15 '!' error lines with the following\ncontext line, plus \"LaTeX Warning\" / \"Undefined control sequence\" hits.\nRun it twice if you have cross-references or a bibliography.\n\noutput_dir empty (the default) uses tool_outputs.latex_build from\nrag_config.json when set, else ./latex_build.",
           "required_parameters": [
             "latex_code"
           ],
@@ -232,7 +232,7 @@
             "output_dir": {
               "type": "string",
               "description": "",
-              "default": "./latex_build"
+              "default": ""
             },
             "timeout_seconds": {
               "type": "integer",
@@ -924,7 +924,7 @@
           "side_effects": "read_only_compute"
         },
         "synthesize_procedural_noise_texture": {
-          "description": "Write a deterministic fBm value-noise map to disk (PNG, NPY, CSV or JSON).\n\nThe original claimed \"deterministic\" while calling\nnp.random.seed(int(time.time()) % 10000) -- different output every run, and\nit reseeded the process-wide NumPy RNG, corrupting reproducibility for every\nother tool in the server. This version takes an explicit seed and uses a\nprivate numpy.random.Generator, so the same arguments always give the same\nbytes and nothing else is disturbed.\n\nbase_frequency is the number of noise cells across the width at octave 0.\nOutput format follows the file extension: .png, .npy, .csv or .json. PNG\nuses Pillow when it is installed and falls back to a built-in zlib writer\nwhen it is not, so a heightmap never fails just because an imaging library\nis missing.",
+          "description": "Write a deterministic fBm value-noise map to disk (PNG, NPY, CSV or JSON).\n\noutput_path empty (the default) uses tool_outputs.noise_png from\nrag_config.json when set, else noise_map.png.\n\nThe original claimed \"deterministic\" while calling\nnp.random.seed(int(time.time()) % 10000) -- different output every run, and\nit reseeded the process-wide NumPy RNG, corrupting reproducibility for every\nother tool in the server. This version takes an explicit seed and uses a\nprivate numpy.random.Generator, so the same arguments always give the same\nbytes and nothing else is disturbed.\n\nbase_frequency is the number of noise cells across the width at octave 0.\nOutput format follows the file extension: .png, .npy, .csv or .json. PNG\nuses Pillow when it is installed and falls back to a built-in zlib writer\nwhen it is not, so a heightmap never fails just because an imaging library\nis missing.",
           "required_parameters": [
             "height",
             "width"
@@ -953,7 +953,7 @@
             "output_path": {
               "type": "string",
               "description": "",
-              "default": "noise_map.png"
+              "default": ""
             },
             "persistence": {
               "type": "number",
@@ -1292,7 +1292,7 @@
           "side_effects": "network"
         },
         "loni_establish_portal_session": {
-          "description": "Authenticate against LONI IDA and cache the session for later downloads.\n\nThe login endpoint is NOT hardcoded -- set LONI_LOGIN_URL (or pass\nlogin_url) to your institution's real LONI form endpoint, https only.\nCredentials come from the Fernet-encrypted vault at ~/.mcp_loni_vault.enc\nand are never echoed back.\n\nIf your institution's SSO blocks password posts, set LONI_SESSION_COOKIE\ninstead ('name=value;name=value' copied from a browser session).",
+          "description": "Authenticate against LONI IDA and cache the session for later downloads.\n\nThe login endpoint is NOT hardcoded -- set LONI_LOGIN_URL (or pass\nlogin_url) to your institution's real LONI form endpoint, https only.\nCredentials come from the Fernet-encrypted vault (default\n~/.mcp_loni_vault.enc; moved by security.archive_credentials.loni_vault)\nand are never echoed back.\n\nIf your institution's SSO blocks password posts, set LONI_SESSION_COOKIE\ninstead ('name=value;name=value' copied from a browser session).",
           "required_parameters": [],
           "parameters": {
             "login_url": {
@@ -1367,7 +1367,7 @@
           "side_effects": "network"
         },
         "xnat_establish_connection": {
-          "description": "Decrypt the local credential vault and open an authenticated XNAT session.\n\nThe vault is a Fernet-encrypted JSON holding 'base_url', 'username' and\n'password' at ~/.mcp_xnat_vault.enc (override with vault_path). The password\nlives only in the Session's auth tuple -- never returned, logged, or stored.\nhttps base_url is required.",
+          "description": "Decrypt the local credential vault and open an authenticated XNAT session.\n\nThe vault is a Fernet-encrypted JSON holding 'base_url', 'username' and\n'password' at the configured vault (default ~/.mcp_xnat_vault.enc; moved by\nsecurity.archive_credentials.xnat_vault, or per call by vault_path). The\npassword lives only in the Session's auth tuple -- never returned, logged,\nor stored. https base_url is required.",
           "required_parameters": [],
           "parameters": {
             "vault_path": {
@@ -1975,7 +1975,7 @@
           "side_effects": "read_only_compute"
         },
         "download_paper_pdf": {
-          "description": "Fetch a paper PDF over HTTP(S) and prove the bytes are a readable PDF.\n\nWrites <name>.pdf plus a <name>.provenance.json sidecar holding the source\nURL, sha256, byte count, page count and fetch time. A payload that is HTML,\na captcha or paywall interstitial, truncated, or unreadable by PyMuPDF is\nreported as an error and is never written with a .pdf extension; pass\nkeep_rejected_payload=True to keep the raw bytes as .rejected.bin.\n\nIf the target already exists and opens as a valid PDF it is reported as\nalready_present and not re-downloaded, unless force_refetch=True. There is\nno resume and no partial rename: bytes land in a temp file and move into\nplace only after they pass every check.\n\nMEMORY: the body is streamed to disk in 1 MB pieces and every check -- magic\nbytes, HTML sniff, %%EOF trailer, sha256, the PyMuPDF open -- reads from that\nfile, so peak memory is one chunk regardless of document size. A PDF cannot be\nparsed from a forward-only stream because its cross reference table sits at the\nend of the file, which is why the bytes land on disk before anything reads them.\n\nmax_bytes tightens the ceiling for a known-small paper; it cannot raise it. A\nContent-Length header is used only to refuse an oversized response BEFORE pulling\nits body, and to report declared against received so a silent truncation is\nvisible. It is never the limit: a chunked response declares nothing, a peer can\ndeclare anything, and the enforced cap counts bytes that actually arrive.",
+          "description": "Fetch a paper PDF over HTTP(S) and prove the bytes are a readable PDF.\n\nWrites <name>.pdf plus a <name>.provenance.json sidecar holding the source\nURL, sha256, byte count, page count and fetch time. A payload that is HTML,\na captcha or paywall interstitial, truncated, or unreadable by PyMuPDF is\nreported as an error and is never written with a .pdf extension; pass\nkeep_rejected_payload=True to keep the raw bytes as .rejected.bin.\n\nIf the target already exists and opens as a valid PDF it is reported as\nalready_present and not re-downloaded, unless force_refetch=True. There is\nno resume and no partial rename: bytes land in a temp file and move into\nplace only after they pass every check.\n\nMEMORY: the body is streamed to disk in 1 MB pieces and every check -- magic\nbytes, HTML sniff, %%EOF trailer, sha256, the PyMuPDF open -- reads from that\nfile, so peak memory is one chunk regardless of document size. A PDF cannot be\nparsed from a forward-only stream because its cross reference table sits at the\nend of the file, which is why the bytes land on disk before anything reads them.\n\nmax_bytes tightens the ceiling for a known-small paper; it cannot raise it. A\nContent-Length header is used only to refuse an oversized response BEFORE pulling\nits body, and to report declared against received so a silent truncation is\nvisible. It is never the limit: a chunked response declares nothing, a peer can\ndeclare anything, and the enforced cap counts bytes that actually arrive.\n\noutput_dir empty (the default) uses tool_outputs.pdf_library from\nrag_config.json when set, else ./research_pdfs.",
           "required_parameters": [
             "url"
           ],
@@ -2003,7 +2003,7 @@
             "output_dir": {
               "type": "string",
               "description": "",
-              "default": "./research_pdfs"
+              "default": ""
             },
             "timeout_seconds": {
               "type": "integer",
@@ -2019,7 +2019,7 @@
           "side_effects": "network"
         },
         "extract_paper_figures": {
-          "description": "Render each figure on a page as its own PNG, with its caption attached.\n\npage_number=0 sweeps the whole document. Raster images and vector drawings\nare clustered into separate figures, so three plots on one page come out as\nthree PNGs rather than one picture of the whole page -- which is what a\nunion-of-all-drawings approach produces. Each crop is then grown to absorb\nthe short text blocks sitting on it, keeping axis labels and tick numbers\ninside the image instead of cutting them off.\n\nEvery figure reports its source (raster, vector or mixed), bbox, area, the\ncaption found near it and a confidence in that match. A crop covering most\nof the page is flagged as a probable full-page scan, not a figure.",
+          "description": "Render each figure on a page as its own PNG, with its caption attached.\n\npage_number=0 sweeps the whole document. Raster images and vector drawings\nare clustered into separate figures, so three plots on one page come out as\nthree PNGs rather than one picture of the whole page -- which is what a\nunion-of-all-drawings approach produces. Each crop is then grown to absorb\nthe short text blocks sitting on it, keeping axis labels and tick numbers\ninside the image instead of cutting them off.\n\nEvery figure reports its source (raster, vector or mixed), bbox, area, the\ncaption found near it and a confidence in that match. A crop covering most\nof the page is flagged as a probable full-page scan, not a figure.\n\noutput_dir empty (the default) uses tool_outputs.extracted_figures from\nrag_config.json when set, else ./extracted_figures.",
           "required_parameters": [
             "pdf_path"
           ],
@@ -2037,7 +2037,7 @@
             "output_dir": {
               "type": "string",
               "description": "",
-              "default": "./extracted_figures"
+              "default": ""
             },
             "page_number": {
               "type": "integer",
@@ -2058,7 +2058,7 @@
           "side_effects": "filesystem_write"
         },
         "extract_paper_tables": {
-          "description": "Pull result tables out of a PDF as structured cells, with defect flags.\n\nResults tables hold the numbers you have to reproduce and are the easiest\nthing to mangle when a PDF is flattened into prose. Each table comes back\nwith its page, bounding box, row and column counts, the cell grid, the\nnearest caption, and flags for ragged rows, empty or merged cells, and\ncolumns that look numeric but contain non-numerics.\n\nWrites one CSV per table when write_csv=True. Zero tables is reported as\ntable_count 0 with the reason, never as a quiet empty success.",
+          "description": "Pull result tables out of a PDF as structured cells, with defect flags.\n\nResults tables hold the numbers you have to reproduce and are the easiest\nthing to mangle when a PDF is flattened into prose. Each table comes back\nwith its page, bounding box, row and column counts, the cell grid, the\nnearest caption, and flags for ragged rows, empty or merged cells, and\ncolumns that look numeric but contain non-numerics.\n\nWrites one CSV per table when write_csv=True. Zero tables is reported as\ntable_count 0 with the reason, never as a quiet empty success.\n\noutput_dir empty (the default) uses tool_outputs.extracted_tables from\nrag_config.json when set, else ./extracted_tables.",
           "required_parameters": [
             "pdf_path"
           ],
@@ -2076,7 +2076,7 @@
             "output_dir": {
               "type": "string",
               "description": "",
-              "default": "./extracted_tables"
+              "default": ""
             },
             "page_end": {
               "type": "integer",
@@ -2102,7 +2102,7 @@
           "side_effects": "filesystem_write"
         },
         "extract_paper_text_anchored": {
-          "description": "Extract PDF text in true reading order with a page+bbox anchor per block.\n\nEvery block keeps an anchor like [[p3:b7]] plus its bounding box, so any\nclaim drawn from it can be traced to the exact spot in the source -- the\nproperty that makes cross-paper reconciliation checkable later. Blocks are\nordered column by column, which is what fixes two-column layout.\n\nWrites <name>_anchored.json (machine-readable blocks) and <name>_reading.md\n(the same text with anchors inline). The result carries an exact character\naccounting identity -- characters_in equals characters_out plus dropped plus\nhyphens removed -- so silent text loss fails the check instead of hiding.",
+          "description": "Extract PDF text in true reading order with a page+bbox anchor per block.\n\nEvery block keeps an anchor like [[p3:b7]] plus its bounding box, so any\nclaim drawn from it can be traced to the exact spot in the source -- the\nproperty that makes cross-paper reconciliation checkable later. Blocks are\nordered column by column, which is what fixes two-column layout.\n\nWrites <name>_anchored.json (machine-readable blocks) and <name>_reading.md\n(the same text with anchors inline). The result carries an exact character\naccounting identity -- characters_in equals characters_out plus dropped plus\nhyphens removed -- so silent text loss fails the check instead of hiding.\n\noutput_dir empty (the default) uses tool_outputs.processed_research from\nrag_config.json when set, else ./processed_research.",
           "required_parameters": [
             "pdf_path"
           ],
@@ -2120,7 +2120,7 @@
             "output_dir": {
               "type": "string",
               "description": "",
-              "default": "./processed_research"
+              "default": ""
             },
             "page_end": {
               "type": "integer",
@@ -2141,7 +2141,7 @@
           "side_effects": "filesystem_write"
         },
         "find_local_paper": {
-          "description": "Look for a paper on disk before fetching it from the internet.\n\nidentifier: a DOI, an arXiv id (with or without the arXiv: prefix, bare works),\na URL, or a bare sha256. Matching runs over the provenance sidecars that\ndownload_paper_pdf already writes, so it recognises the same paper under a\ndifferent filename or a different URL spelling rather than only the same path.\n\nEvery hit is re-verified rather than trusted: the file is re-opened, its %PDF-\nmagic bytes re-checked and its sha256 recomputed against the sidecar. A cached\ncopy that is truncated, missing, replaced, or that turns out to have been a\nbot-check page is reported as such instead of served as a success -- check\n'verification' before using a match.\n\nAbsence is not a verdict on the paper. It means \"not in the directories\nsearched\", and those directories are echoed back so the claim stays checkable.\n\nSet PAPER_LIBRARY_DIR (path-separator separated) to search a read-only corpus\nbeyond the download directory.",
+          "description": "Look for a paper on disk before fetching it from the internet.\n\nidentifier: a DOI, an arXiv id (with or without the arXiv: prefix, bare works),\na URL, or a bare sha256. Matching runs over the provenance sidecars that\ndownload_paper_pdf already writes, so it recognises the same paper under a\ndifferent filename or a different URL spelling rather than only the same path.\n\nEvery hit is re-verified rather than trusted: the file is re-opened, its %PDF-\nmagic bytes re-checked and its sha256 recomputed against the sidecar. A cached\ncopy that is truncated, missing, replaced, or that turns out to have been a\nbot-check page is reported as such instead of served as a success -- check\n'verification' before using a match.\n\nAbsence is not a verdict on the paper. It means \"not in the directories\nsearched\", and those directories are echoed back so the claim stays checkable.\n\nSet PAPER_LIBRARY_DIR (path-separator separated) to search a read-only corpus\nbeyond the download directory.\n\noutput_dir empty (the default) uses tool_outputs.pdf_library from\nrag_config.json when set, else ./research_pdfs.",
           "required_parameters": [
             "identifier"
           ],
@@ -2159,7 +2159,7 @@
             "output_dir": {
               "type": "string",
               "description": "",
-              "default": "./research_pdfs"
+              "default": ""
             },
             "verify_hashes": {
               "type": "boolean",

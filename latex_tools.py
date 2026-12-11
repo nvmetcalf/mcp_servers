@@ -91,11 +91,37 @@ def _error(message, code: str = "INVALID_REQUEST") -> str:
     }, indent=2)
 
 
+DEFAULT_LATEX_BUILD = "./latex_build"
+DEFAULT_EQUATION_PNG = "./equation.png"
+
+
+def _configured_output(key, requested, built_in_default):
+    """Where a tool writes: explicit argument first, then tool_outputs.<key>
+    from rag_config.json, then this server's built-in default.
+
+    Guarded function-local import: rag_config.json belongs to rag-tools and
+    this server must boot without it, so a missing or broken config falls back
+    to exactly the path used before the key existed. A relative configured
+    value resolves against paths.workspace_root, NOT the process working
+    directory -- the built-in defaults are CWD-relative and scatter when a
+    client launches the server from elsewhere.
+    """
+    text = (requested or "").strip()
+    if text:
+        return text
+    try:
+        import _rag_config
+        return _rag_config.configured_path("tool_outputs." + key,
+                                           built_in_default)
+    except Exception:  # noqa: BLE001 - rag config is optional here; the built-in fallback is the point
+        return built_in_default
+
+
 @mcp.tool()
 def validate_and_compile_latex(
     latex_code: str,
     engine: str = "pdflatex",
-    output_dir: str = "./latex_build",
+    output_dir: str = "",
     timeout_seconds: int = 120,
 ) -> str:
     """
@@ -105,7 +131,12 @@ def validate_and_compile_latex(
     success; on failure returns up to 15 '!' error lines with the following
     context line, plus "LaTeX Warning" / "Undefined control sequence" hits.
     Run it twice if you have cross-references or a bibliography.
+
+    output_dir empty (the default) uses tool_outputs.latex_build from
+    rag_config.json when set, else ./latex_build.
     """
+    output_dir = _configured_output("latex_build", output_dir,
+                                    DEFAULT_LATEX_BUILD)
     if engine not in ALLOWED_ENGINES:
         return (_error(f"engine must be one of {list(ALLOWED_ENGINES)}, "
                 f"got '{engine}'."))
@@ -303,7 +334,7 @@ def format_bibtex_citations(doi_or_query: str) -> str:
 @mcp.tool()
 def render_latex_equation_to_png(
     equation_latex: str,
-    output_path: str = "./equation.png",
+    output_path: str = "",
     dpi: int = 300,
     font_size: int = 18,
 ) -> str:
@@ -315,7 +346,12 @@ def render_latex_equation_to_png(
     and Greek letters work, but LaTeX packages, \\begin{align} and \\text{} with
     arbitrary content do not. For those, compile a document with
     validate_and_compile_latex.
+
+    output_path empty (the default) uses tool_outputs.equation_png from
+    rag_config.json when set, else ./equation.png.
     """
+    output_path = _configured_output("equation_png", output_path,
+                                     DEFAULT_EQUATION_PNG)
     clean_eq = (equation_latex or "").strip()
     if not clean_eq:
         return _error("equation_latex is empty.")

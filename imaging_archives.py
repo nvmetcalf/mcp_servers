@@ -64,11 +64,44 @@ mcp = MCPServer("imaging-archives")
 
 # Both archives decrypt with the same local key but keep separate vaults, so a
 # stale XNAT password can never be replayed against LONI.
-KEY_PATH = os.path.abspath(os.path.expanduser("~/.xnat_key.key"))
-XNAT_VAULT_PATH = os.path.abspath(
-    os.path.expanduser("~/.mcp_xnat_vault.enc"))
-LONI_VAULT_PATH = os.path.abspath(
-    os.path.expanduser("~/.mcp_loni_vault.enc"))
+#
+# The three locations are overridable through security.archive_credentials in
+# rag_config.json. The DEFAULT_* literals are what every machine used before
+# those keys existed, and what an empty or absent key still means, so adding
+# the config changed no behaviour while the values stayed empty. Resolution is
+# per call, not at import: rag_config.json can be edited while the server
+# runs, and this server must boot on a machine with no rag config at all --
+# which is why _rag_config is imported inside the resolver, guarded, and never
+# at module scope (a module-scope import of a project-local file once killed a
+# server when that file went missing).
+DEFAULT_KEY_PATH = "~/.xnat_key.key"
+DEFAULT_XNAT_VAULT_PATH = "~/.mcp_xnat_vault.enc"
+DEFAULT_LONI_VAULT_PATH = "~/.mcp_loni_vault.enc"
+
+
+def _credential_path(which, default):
+    """One archive credential path, config-aware and never raising."""
+    try:
+        import _rag_config
+        return _rag_config.configured_path(
+            "security.archive_credentials." + which, default)
+    except Exception:  # noqa: BLE001 - rag config is optional here; this fallback is the built-in default
+        return os.path.abspath(os.path.expanduser(default))
+
+
+def key_path():
+    """The Fernet key both vaults decrypt with."""
+    return _credential_path("key_path", DEFAULT_KEY_PATH)
+
+
+def xnat_vault_path():
+    """Where the XNAT credential vault lives."""
+    return _credential_path("xnat_vault", DEFAULT_XNAT_VAULT_PATH)
+
+
+def loni_vault_path():
+    """Where the LONI credential vault lives."""
+    return _credential_path("loni_vault", DEFAULT_LONI_VAULT_PATH)
 
 # Live sessions. Never serialised, never returned to the caller, and kept apart
 # so an expired XNAT cookie cannot be sent to a LONI host.
@@ -196,20 +229,23 @@ def xnat_establish_connection(vault_path: str = "") -> str:
     Decrypt the local credential vault and open an authenticated XNAT session.
 
     The vault is a Fernet-encrypted JSON holding 'base_url', 'username' and
-    'password' at ~/.mcp_xnat_vault.enc (override with vault_path). The password
-    lives only in the Session's auth tuple -- never returned, logged, or stored.
-    https base_url is required.
+    'password' at the configured vault (default ~/.mcp_xnat_vault.enc; moved by
+    security.archive_credentials.xnat_vault, or per call by vault_path). The
+    password lives only in the Session's auth tuple -- never returned, logged,
+    or stored. https base_url is required.
     """
     global _xnat_session, _xnat_base_url
 
-    resolved_vault = os.path.abspath(os.path.expanduser(vault_path or XNAT_VAULT_PATH))
-    if not os.path.isfile(KEY_PATH):
-        return _error(f"decryption key not found at '{KEY_PATH}'.")
+    resolved_key = key_path()
+    resolved_vault = os.path.abspath(
+        os.path.expanduser(vault_path or xnat_vault_path()))
+    if not os.path.isfile(resolved_key):
+        return _error(f"decryption key not found at '{resolved_key}'.")
     if not os.path.isfile(resolved_vault):
         return _error(f"credential vault not found at '{resolved_vault}'.")
 
     try:
-        with open(KEY_PATH, "rb") as key_handle:
+        with open(resolved_key, "rb") as key_handle:
             key = key_handle.read()
         with open(resolved_vault, "rb") as vault_handle:
             blob = vault_handle.read()
@@ -217,7 +253,7 @@ def xnat_establish_connection(vault_path: str = "") -> str:
             creds = json.loads(Fernet(key).decrypt(blob).decode("utf-8"))
         except Exception:
             return (_error("could not decrypt the vault. The key at "
-                    "'~/.xnat_key.key' does not match it, or it is corrupt."))
+                    f"'{resolved_key}' does not match it, or it is corrupt."))
     except OSError as exc:
         return _error(f"could not read credential files: {exc}")
 
@@ -701,20 +737,22 @@ def _require_https(url: str, label: str):
 
 def _load_loni_credentials():
     """Decrypt the local vault. Returns (username, password) or (None, error)."""
-    if not os.path.isfile(KEY_PATH):
-        return None, f"Error: decryption key not found at '{KEY_PATH}'."
-    if not os.path.isfile(LONI_VAULT_PATH):
-        return None, f"Error: credential vault not found at '{LONI_VAULT_PATH}'."
+    resolved_key = key_path()
+    resolved_vault = loni_vault_path()
+    if not os.path.isfile(resolved_key):
+        return None, f"Error: decryption key not found at '{resolved_key}'."
+    if not os.path.isfile(resolved_vault):
+        return None, f"Error: credential vault not found at '{resolved_vault}'."
     try:
-        with open(KEY_PATH, "rb") as key_handle:
+        with open(resolved_key, "rb") as key_handle:
             key = key_handle.read()
-        with open(LONI_VAULT_PATH, "rb") as vault_handle:
+        with open(resolved_vault, "rb") as vault_handle:
             blob = vault_handle.read()
         try:
             payload = json.loads(Fernet(key).decrypt(blob).decode("utf-8"))
         except Exception:
             return None, ("Error: could not decrypt the LONI vault. The key at "
-                          "'~/.xnat_key.key' does not match this vault, or the "
+                          f"'{resolved_key}' does not match this vault, or the "
                           "vault is corrupt.")
         username = str(payload.get("username", "")).strip()
         password = str(payload.get("password", ""))
@@ -767,7 +805,8 @@ def loni_establish_portal_session(login_url: str = "") -> str:
 
     The login endpoint is NOT hardcoded -- set LONI_LOGIN_URL (or pass
     login_url) to your institution's real LONI form endpoint, https only.
-    Credentials come from the Fernet-encrypted vault at ~/.mcp_loni_vault.enc
+    Credentials come from the Fernet-encrypted vault (default
+    ~/.mcp_loni_vault.enc; moved by security.archive_credentials.loni_vault)
     and are never echoed back.
 
     If your institution's SSO blocks password posts, set LONI_SESSION_COOKIE

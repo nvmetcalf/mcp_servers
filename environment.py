@@ -313,11 +313,37 @@ PYTHON_LIBRARIES = {
                             "offsets like '+05:30' resolve)",)),
 }
 
+# The three archive credential locations imaging-archives actually opens. The
+# dict key is the built-in default AND the report label; the effective path is
+# resolved through the same security.archive_credentials keys that
+# imaging_archives._credential_path reads, so this report cannot drift from
+# what that server will open. With no rag config the default is reported --
+# which is exactly what imaging_archives itself falls back to.
 CREDENTIAL_FILES = {
-    "~/.xnat_key.key": "Fernet key that decrypts both archive vaults",
-    "~/.mcp_xnat_vault.enc": "XNAT credentials (xnat_establish_connection)",
-    "~/.mcp_loni_vault.enc": "LONI credentials (loni_establish_portal_session)",
+    "~/.xnat_key.key": ("key_path",
+                        "Fernet key that decrypts both archive vaults"),
+    "~/.mcp_xnat_vault.enc": ("xnat_vault",
+                              "XNAT credentials (xnat_establish_connection)"),
+    "~/.mcp_loni_vault.enc": ("loni_vault",
+                              "LONI credentials (loni_establish_portal_session)"),
 }
+
+
+def _archive_credential_path(which, default_path):
+    """Resolve one imaging-archives credential path the way that server does.
+
+    Same dotted keys and same fallbacks as imaging_archives._credential_path,
+    so report_environment_capabilities describes the files the server will
+    actually open rather than the files someone remembered to update here.
+    Guarded import: this reporter must answer on a box with no rag config, and
+    must never die because a sibling module or its dependencies are missing.
+    """
+    try:
+        import _rag_config
+        return _rag_config.configured_path(
+            "security.archive_credentials." + which, default_path)
+    except Exception:  # noqa: BLE001 - the default is the honest fallback
+        return os.path.abspath(os.path.expanduser(default_path))
 
 # Presence only -- the values are never read into the response.
 ENVIRONMENT_VARIABLES = {
@@ -407,11 +433,11 @@ def report_environment_capabilities() -> str:
         status["all_tools_reachable"] = not status["missing_required"]
 
     credentials = {}
-    for raw, purpose in CREDENTIAL_FILES.items():
-        expanded = os.path.abspath(os.path.expanduser(raw))
-        credentials[raw] = {"path": expanded,
-                            "present": os.path.isfile(expanded),
-                            "purpose": purpose}
+    for default_path, (which, purpose) in CREDENTIAL_FILES.items():
+        expanded = _archive_credential_path(which, default_path)
+        credentials[default_path] = {"path": expanded,
+                                     "present": os.path.isfile(expanded),
+                                     "purpose": purpose}
 
     variables = {}
     for name, (owner, purpose) in ENVIRONMENT_VARIABLES.items():

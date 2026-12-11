@@ -112,6 +112,40 @@ def resolve(cfg, text):
     return os.path.normpath(os.path.join(expand(root), text))
 
 
+def configured_path(dotted, fallback):
+    """Resolve one config path by dotted key, for servers that own a static
+    default and want it overridable without importing this module at module
+    scope (e.g. "tool_outputs.latex_build", "security.archive_credentials.key_path").
+
+    A configured value resolves like every other path here: ~ and %VAR% expand,
+    a relative value hangs off workspace_root. An absent key, an empty value,
+    an unreadable config, or a config file that does not exist all return
+    `fallback` expanded -- which is exactly the behaviour the owning server had
+    before any key existed. That is the contract: adding a key to
+    rag_config.json must never change what a server does while the key is
+    empty, and a server with no rag config at all must keep booting.
+
+    Never raises. Callers still wrap the IMPORT of this module in try/except,
+    because _rag_config.py is project-local and a module-scope import of it
+    once killed a server when the file went missing (see environment.py's
+    report_environment_capabilities docstring for the outage).
+    """
+    try:
+        cfg, _source, error = load_config()
+        if error:
+            raise ValueError(error)
+        node = cfg
+        for part in dotted.split("."):
+            node = node.get(part) if isinstance(node, dict) else None
+            if node is None:
+                break
+        if isinstance(node, str) and node.strip():
+            return resolve(cfg, node.strip())
+    except Exception:  # noqa: BLE001 - config is optional; the fallback is the point
+        pass
+    return os.path.abspath(os.path.expanduser(fallback)) if fallback else ""
+
+
 def platform_key():
     name = platform.system().lower()
     if name.startswith("win"):
