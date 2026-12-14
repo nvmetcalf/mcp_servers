@@ -24,7 +24,9 @@ import io
 import sys
 import json
 import gzip
+import time
 import zlib
+import difflib
 import urllib.parse
 import requests
 import pymupdf
@@ -62,6 +64,7 @@ except ImportError:
 # The guardrail layer. Imported, not merely present in the tree: a guard module
 # that nothing loads enforces nothing, which is the fault _check_policy_wiring.py
 # exists to make impossible. Installed below, once the tools exist.
+import _mcp_config  # noqa: E402
 import policy_guard  # noqa: E402
 
 from mcp.server.mcpserver import MCPServer
@@ -168,11 +171,67 @@ def fetch_failed(text):
     return False
 
 
+def _brief(text, limit: int = 200) -> str:
+    """Shorten text for a diagnostic line and announce what was left out.
+
+    A silently cut message is indistinguishable from a complete one, which is how
+    a long traceback turns into a confident short summary of itself. The omitted
+    count travels with the text, so a reader can tell the source said more.
+    """
+    text = str(text)
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "... [truncated, %d characters omitted]" % (
+        len(text) - limit)
+
+
+def _contact_address() -> str:
+    """The contact address for outgoing API requests, or "" when none is set.
+
+    Three places can supply it, in the documented precedence order: the
+    OPENALEX_MAILTO variable, then credentials.openalex.mailto in
+    mcp_config.json, then NCBI_EMAIL as the long-standing fallback.
+
+    A contact address is not a credential -- it is designed to travel in a
+    User-Agent -- but it is still personal data, so it goes to the API and into
+    no log, report or error string of ours.
+    """
+    from_env = (os.environ.get("OPENALEX_MAILTO") or "").strip()
+    if from_env:
+        return from_env
+    cfg, _source, error = _mcp_config.load()
+    if not error:
+        configured = str(_mcp_config.get(
+            cfg, "credentials.openalex.mailto", "") or "").strip()
+        if configured:
+            return configured
+    return (os.environ.get("NCBI_EMAIL") or "").strip()
+
+
 def _api_user_agent():
-    contact = (os.environ.get("OPENALEX_MAILTO")
-               or os.environ.get("NCBI_EMAIL") or "").strip()
     ua = "ClineAcademicMCP/1.0 (non-interactive research assistant)"
+    contact = _contact_address()
     return ua + (" contact:" + contact if contact else "")
+
+
+def _ncbi_email() -> str:
+    """Entrez's required contact address.
+
+    Entrez throttles callers that identify nobody, and the old code reached
+    straight for an environment variable, so a workspace that configured its
+    contact in the config file still sent researcher@localhost on every Entrez
+    request and got the throttling that comes with it.
+    """
+    from_env = (os.environ.get("NCBI_EMAIL") or "").strip()
+    if from_env:
+        return from_env
+    cfg, _source, error = _mcp_config.load()
+    if not error:
+        configured = str(_mcp_config.get(
+            cfg, "servers.research_tools.ncbi_email", "") or "").strip()
+        if configured:
+            return configured
+    return "researcher@localhost"
 
 
 # Used for arbitrary model-supplied URLs: honest about being a bot, silent about
@@ -230,9 +289,9 @@ DEFAULT_PROCESSED = "./processed_research"
 
 def _configured_output(key, requested, built_in_default):
     """Where a tool writes: explicit argument first, then tool_outputs.<key>
-    from rag_config.json, then this server's built-in default.
+    from mcp_config.json, then this server's built-in default.
 
-    Guarded function-local import: rag_config.json belongs to rag-tools and
+    Guarded function-local import: mcp_config.json belongs to rag-tools and
     this server must boot without it, so a missing or broken config falls back
     to exactly the path used before the key existed. A relative configured
     value resolves against paths.workspace_root, NOT the process working
@@ -262,7 +321,7 @@ def parse_academic_paper(
     path of the written Markdown, which you should then read in line slices.
 
     output_dir empty (the default) uses tool_outputs.processed_research from
-    rag_config.json when set, else ./processed_research.
+    mcp_config.json when set, else ./processed_research.
     """
     output_dir = _configured_output("processed_research", output_dir,
                                     DEFAULT_PROCESSED)
@@ -355,10 +414,28 @@ def search_the_web(query: str, max_results: int = 5) -> str:
 
     Returns {"results": [...], "content_safety": {...}}. The previews are fetched
     pages and are labelled as data, not treated as instructions.
+
+    When a source could not contribute, the payload also carries
+    "sources_that_did_not_contribute", and a search that found nothing names what
+    every source did. Read that before concluding a topic is undocumented:
+    OpenAlex answers anonymous searches with HTTP 429 under load, and until
+    recently a 429 was indistinguishable from an index with nothing in it. Set
+    credentials.openalex.api_key in mcp_config.json, or export OPENALEX_API_KEY,
+    if academic hits matter for the query.
+
+    A per-source note is capped at 200 characters and states how many characters
+    it truncated, so a short note is never mistaken for the whole message a source
+    returned.
     """
     max_results = max(1, min(int(max_results), 20))
     raw_candidates = []
     seen_urls = set()
+    # What each source actually did, kept so an empty or thin result can be told
+    # apart from a source that failed. Before this, a 429 from OpenAlex fell
+    # through an `if status_code == 200` and produced no candidates, which is the
+    # same observable outcome as the index having nothing to say -- and the
+    # message the caller got was "No results discovered for this query."
+    source_notes = {}
 
     def add_candidate(title, url, snippet):
         if url and url not in seen_urls:
@@ -369,15 +446,25 @@ def search_the_web(query: str, max_results: int = 5) -> str:
 
     if DDGS is not None:
         try:
+            ddg_hits = 0
             for hit in DDGS().text(query, max_results=max_results * 2):
                 add_candidate(
                     hit.get("title", ""),
                     hit.get("href", ""),
                     hit.get("body", hit.get("snippet", "")),
                 )
+                ddg_hits += 1
+            source_notes["duckduckgo"] = (
+                "%d hit(s)" % ddg_hits if ddg_hits
+                else "answered normally with 0 hits")
         except Exception as exc:
+            source_notes["duckduckgo"] = (
+                "failed: %s: %s" % (type(exc).__name__, _brief(exc)))
             print(f"DuckDuckGo search unavailable: {exc}", file=sys.stderr)
     else:
+        source_notes["duckduckgo"] = (
+            "not installed (ddgs / duckduckgo_search); "
+            "fell back to OpenAlex + Wikipedia")
         print(
             "ddgs / duckduckgo_search not installed; "
             "falling back to OpenAlex + Wikipedia.",
@@ -385,20 +472,19 @@ def search_the_web(query: str, max_results: int = 5) -> str:
         )
 
     try:
-        openalex_url = (
-            "https://api.openalex.org/works?search="
-            f"{requests.utils.quote(query)}&per-page=5"
-        )
-        # NET-EXEMPT: fixed authority -- the host above is a literal, so only the
-        # query string is caller-supplied and it cannot change where this goes.
-        resp = requests.get(
-            openalex_url,
-            headers={"User-Agent": _api_user_agent()},
-            timeout=10,
-            allow_redirects=False,
-        )
-        if resp.status_code == 200:
-            for work in resp.json().get("results", []):
+        # Routed through _openalex_get rather than issuing its own request, so
+        # this path gets the api_key, the polite-queue mailto and the Retry-After
+        # backoff instead of being the one call site that silently had none of
+        # them -- which it was, and it was also the call agents use most.
+        # No select= here on purpose: abstract_inverted_index is what builds the
+        # snippet, and the field list the citation tools request does not carry it.
+        payload, openalex_err = _openalex_get(
+            "/works", {"search": query, "per-page": 5}, timeout=10)
+        if payload is None:
+            source_notes["openalex"] = openalex_err or "failed for an unknown reason"
+        else:
+            works = payload.get("results", [])
+            for work in works:
                 doi = work.get("doi") or ""
                 landing = (
                     (work.get("primary_location") or {}).get(
@@ -415,7 +501,12 @@ def search_the_web(query: str, max_results: int = 5) -> str:
                     snippet = " ".join(word[0] for word in ordered[:40])
                 if landing:
                     add_candidate(work.get("title", ""), landing, snippet)
+            source_notes["openalex"] = (
+                "%d work(s)" % len(works) if works
+                else "answered normally with 0 works for this query")
     except Exception as exc:
+        source_notes["openalex"] = (
+            "failed: %s: %s" % (type(exc).__name__, _brief(exc)))
         print(f"OpenAlex lookup failed: {exc}", file=sys.stderr)
 
     if len(raw_candidates) < max_results:
@@ -436,7 +527,8 @@ def search_the_web(query: str, max_results: int = 5) -> str:
                 allow_redirects=False,
             )
             if resp.status_code == 200:
-                for item in resp.json()["query"]["search"]:
+                wiki_items = resp.json()["query"]["search"]
+                for item in wiki_items:
                     title = item.get("title", "")
                     clean = re.sub(r"<[^>]*>", "", item.get("snippet", ""))
                     add_candidate(
@@ -445,11 +537,30 @@ def search_the_web(query: str, max_results: int = 5) -> str:
                         + requests.utils.quote(title.replace(" ", "_")),
                         clean,
                     )
+                source_notes["wikipedia"] = "%d item(s)" % len(wiki_items)
+            else:
+                source_notes["wikipedia"] = (
+                    "returned HTTP %d" % resp.status_code)
         except Exception as exc:
+            source_notes["wikipedia"] = (
+                "failed: %s: %s" % (type(exc).__name__, _brief(exc)))
             print(f"Wikipedia lookup failed: {exc}", file=sys.stderr)
 
+    if "wikipedia" not in source_notes:
+        source_notes["wikipedia"] = (
+            "not queried -- earlier sources already produced enough candidates")
+
     if not raw_candidates:
-        return "No results discovered for this query."
+        # Naming what each source did is the entire point of this change. "No
+        # results discovered for this query" sent people off to reword a query
+        # that was fine, when the actual answer was that OpenAlex had returned
+        # 429 and ddgs was not installed. An empty index and a failed source are
+        # different facts, and only the first means the literature is quiet.
+        detail = "; ".join("%s: %s" % (name, note)
+                           for name, note in sorted(source_notes.items()))
+        return ("No results discovered for this query. What each source did -- "
+                "%s. A source that failed is not a source that found nothing."
+                % (detail or "no source was queried"))
 
     validated = []
     preview_chars = max(400, 20000 // max_results)
@@ -474,12 +585,23 @@ def search_the_web(query: str, max_results: int = 5) -> str:
                 if len(validated) >= max_results:
                     break
 
+    # A note describes a failure rather than a quiet source. Matching on the text
+    # is safe only because this function writes every note in the dict itself; a
+    # note from anywhere else would need a real flag alongside it.
+    degraded = {name: note for name, note in sorted(source_notes.items())
+                if ("failed" in note.lower() or "http " in note.lower()
+                    or "not installed" in note.lower())}
+
     if not validated:
+        detail = "; ".join("%s: %s" % (name, note)
+                           for name, note in sorted(source_notes.items()))
         if fetch_failures:
             return (f"Search found candidate URLs but all {len(fetch_failures)} "
                     f"fetches failed; the first said {fetch_failures[0]}. This is "
-                    f"a fetch problem, not an empty search.")
-        return "Search found candidate URLs but none could be parsed."
+                    f"a fetch problem, not an empty search. What each source did "
+                    f"to produce those candidates -- {detail}.")
+        return ("Search found candidate URLs but none could be parsed. What each "
+                f"source did -- {detail}.")
     payload = {
         "results": validated,
         "content_safety": screen_json_payload(validated),
@@ -488,6 +610,11 @@ def search_the_web(query: str, max_results: int = 5) -> str:
         # Partial success has to be visible: 3 of 8 candidates is not 3 of 3.
         payload["candidates_that_failed_to_fetch"] = len(fetch_failures)
         payload["first_fetch_failure"] = fetch_failures[0]
+    if degraded:
+        # The result set is what a search returned, not what it could not return.
+        # A caller deciding "this topic is thin" from four results has to know
+        # that the academic source contributed none of them.
+        payload["sources_that_did_not_contribute"] = degraded
     return json.dumps(payload, indent=2)
 
 
@@ -694,7 +821,7 @@ def fetch_from_pubmed(query: str, max_results: int = 5) -> str:
     """
     max_results = max(1, min(int(max_results), 50))
     try:
-        Entrez.email = os.environ.get("NCBI_EMAIL", "researcher@localhost")
+        Entrez.email = _ncbi_email()
 
         handle = Entrez.esearch(db="pubmed", term=query, retmax=max_results)
         record = Entrez.read(handle)
@@ -765,38 +892,185 @@ OPENALEX_BASE = "https://api.openalex.org"
 OPENALEX_SELECT = ("id,display_name,publication_year,cited_by_count,"
                    "primary_location,doi,open_access,best_oa_location")
 
+# Bounded retry for a throttled response. Both numbers are ceilings, not
+# expectations. OpenAlex answers a 429 with a Retry-After in whole seconds and
+# sometimes in whole minutes when it is loaded, and a tool that obeyed those
+# faithfully would sit holding an MCP call open for a quarter of an hour instead
+# of answering. Waiting is only worth it up to the point where failing fast and
+# naming the cause helps the caller more than arriving eventually does.
+OPENALEX_MAX_ATTEMPTS = 3
+OPENALEX_RETRY_BUDGET_SECONDS = 8.0
 
-def _openalex_get(path: str, params: dict):
-    """GET an OpenAlex endpoint. Returns (payload, None) or (None, error)."""
-    query = dict(params)
-    mailto = os.environ.get("OPENALEX_MAILTO", "").strip()
-    if mailto:
-        # OpenAlex runs a free open queue and a faster polite queue for callers
-        # that leave contact details; passing it is the difference between a 429
-        # under load and a normal response.
-        query["mailto"] = mailto
+
+def _openalex_key() -> str:
+    """The OpenAlex API key, or "" when there is none.
+
+    Returned so it can be placed on an outgoing request and for no other reason.
+    It must never appear in a log line, an error string or a tool result --
+    _openalex_key_status() is the function allowed to describe it to a caller.
+    """
+    cfg, _source, error = _mcp_config.load()
+    key, _origin, _reason = _mcp_config.credential(
+        "openalex", env_var="OPENALEX_API_KEY", cfg={} if error else cfg)
+    return key or ""
+
+
+def _openalex_key_status() -> dict:
+    """What may be said about the key: that there is one, and from where."""
+    cfg, _source, error = _mcp_config.load()
+    return _mcp_config.credential_report(
+        "openalex", env_var="OPENALEX_API_KEY", cfg={} if error else cfg)
+
+
+def _openalex_query(params) -> dict:
+    """Add the optional identity parameters every OpenAlex request carries.
+
+    mailto is the polite-queue hint and api_key is the authenticated path. They
+    are not the same thing and the difference matters when diagnosing a 429: a
+    mailto address buys a modest allowance on the anonymous queue and nothing
+    near what a key with credits buys. Both are read per call, so an edit to
+    mcp_config.json lands without a restart.
+    """
+    query = dict(params or {})
+    contact = _contact_address()
+    if contact:
+        query["mailto"] = contact
+    key = _openalex_key()
+    if key:
+        query["api_key"] = key
+    return query
+
+
+def _retry_wait(response, seconds_left: float):
+    """Seconds to wait before re-sending, or None when retrying is pointless.
+
+    Only 429 and 5xx qualify. A 404 will be a 404 again and a 400 means the query
+    itself is malformed, so re-sending either is pure delay against the budget.
+    """
+    code = response.status_code
+    if code != 429 and code < 500:
+        return None
+    stated = (response.headers.get("Retry-After") or "").strip()
+    wait = 1.0
+    if stated:
+        try:
+            wait = max(0.5, float(int(stated)))
+        except ValueError:
+            # The HTTP-date form of Retry-After. Deciding it properly needs a
+            # clock comparison against a parsed date; treating an unreadable hint
+            # as "soon" is honest here, because the budget is what really bounds
+            # the wait and a second attempt will read the header again.
+            wait = 1.0
+    if wait > seconds_left:
+        return None
+    return wait
+
+
+def _openalex_detail(payload) -> str:
+    """OpenAlex's own explanation of a failure, when it sent one.
+
+    The API answers a bad request with error/message/notice fields and usually
+    names the parameter it objected to. Dropping them turned "your filter is
+    invalid" into "HTTP 400", which is a dead end for whoever reads it next.
+    """
+    if not isinstance(payload, dict):
+        return ""
+    parts = []
+    for key in ("error", "message", "notice", "detail"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            parts.append(_brief(value.strip(), 300))
+    return (" OpenAlex said: " + " | ".join(parts)) if parts else ""
+
+
+def _openalex_http_error(response, attempts: int) -> str:
+    """A failure that names what happened and what would change it.
+
+    The status code used to be the entire message. That is how a 429 -- a request
+    that would very likely have succeeded with a key, or in ten seconds -- reached
+    a caller as an unexplained empty result, and why "OpenAlex often returns
+    nothing" looked like a property of the index rather than of this client.
+    """
+    code = response.status_code
     try:
-        # NET-EXEMPT: fixed authority -- OPENALEX_BASE is a module literal and every
-        # caller passes a path beginning /works, so the authority cannot be altered.
-        response = requests.get(
-            f"{OPENALEX_BASE}{path}",
-            params=query,
-            headers={"User-Agent": _api_user_agent()},
-            timeout=25,
-            allow_redirects=False,
-        )
-    except requests.RequestException as exc:
-        return None, (f"Error: OpenAlex request failed: "
-                      f"{type(exc).__name__}")
-    if response.status_code == 404:
-        return None, ("Error: OpenAlex has no record for that identifier. "
-                      "Try a title search instead of a DOI.")
-    if response.status_code != 200:
-        return None, f"Error: OpenAlex returned HTTP {response.status_code}."
-    try:
-        return response.json(), None
+        body = response.json()
     except ValueError:
-        return None, "Error: OpenAlex returned a non-JSON body."
+        body = None
+    suffix = _openalex_detail(body)
+    if code != 429:
+        return "Error: OpenAlex returned HTTP %d.%s" % (code, suffix)
+
+    status = _openalex_key_status()
+    if status.get("configured"):
+        key_note = ("An API key IS configured (from %s), so this is that key's "
+                    "allowance being exhausted, not an unauthenticated request."
+                    % status.get("source"))
+    else:
+        key_note = ("No OpenAlex API key is configured, so this used the "
+                    "anonymous queue. Set credentials.openalex.api_key or "
+                    "api_key_file in mcp_config.json, or export "
+                    "OPENALEX_API_KEY. A mailto address alone is not a "
+                    "substitute for a key under load.")
+    stated = (response.headers.get("Retry-After") or "").strip()
+    waited = (" Retry-After asked for %ss." % stated) if stated else ""
+    return ("Error: OpenAlex rate-limited this request (HTTP 429) after %d "
+            "attempt(s) inside a %.0fs wait budget.%s %s%s"
+            % (attempts, OPENALEX_RETRY_BUDGET_SECONDS, waited, key_note,
+               suffix))
+
+
+def _openalex_get(path: str, params: dict, timeout: int = 25):
+    """GET an OpenAlex endpoint. Returns (payload, None) or (None, error).
+
+    A throttled or server-side failure is retried after the delay the service
+    asked for, inside OPENALEX_RETRY_BUDGET_SECONDS, and the cause it gave up on
+    is named. Everything that is not a 200 comes back as an error string rather
+    than as an empty result set, because the two read completely differently to
+    whoever is deciding whether the literature contains their topic or whether
+    this tool just failed to ask.
+    """
+    query = _openalex_query(params)
+    deadline = time.monotonic() + OPENALEX_RETRY_BUDGET_SECONDS
+    transport_error = ""
+    for attempt in range(1, OPENALEX_MAX_ATTEMPTS + 1):
+        try:
+            # NET-EXEMPT: fixed authority -- OPENALEX_BASE is a module literal and
+            # every caller passes a path beginning /works, so the authority cannot
+            # be altered. api_key is added to the query string, never to the host,
+            # and no message below echoes the query dict it lives in.
+            response = requests.get(
+                f"{OPENALEX_BASE}{path}",
+                params=query,
+                headers={"User-Agent": _api_user_agent()},
+                timeout=timeout,
+                allow_redirects=False,
+            )
+        except requests.RequestException as exc:
+            transport_error = (f"Error: OpenAlex request failed: "
+                               f"{type(exc).__name__}")
+            remaining = deadline - time.monotonic()
+            if attempt >= OPENALEX_MAX_ATTEMPTS or remaining <= 0:
+                return None, transport_error
+            time.sleep(min(1.0, remaining))
+            continue
+
+        if response.status_code == 200:
+            try:
+                return response.json(), None
+            except ValueError:
+                return None, "Error: OpenAlex returned a non-JSON body."
+
+        if response.status_code == 404:
+            return None, ("Error: OpenAlex has no record for that identifier. "
+                          "Try a title search instead of a DOI.")
+
+        remaining = deadline - time.monotonic()
+        wait = _retry_wait(response, remaining)
+        if wait is None or attempt >= OPENALEX_MAX_ATTEMPTS:
+            return None, _openalex_http_error(response, attempt)
+        time.sleep(wait)
+
+    return None, transport_error or "Error: OpenAlex request did not complete."
 
 
 def _work_brief(work: dict) -> dict:
@@ -829,9 +1103,12 @@ def trace_citation_network(
     Walk the citation graph around one paper, using OpenAlex.
 
     identifier: a DOI ('10.1038/nature12373' or a doi.org URL), an arXiv id
-    ('2105.00001' or an arxiv.org URL), or a bare title. A title falls back to an
-    OpenAlex search and uses the top hit, so read 'matched_by' and
-    'matched_work' before trusting anything downstream of it.
+    ('2105.00001' or an arxiv.org URL), or a bare title. A title resolves only
+    against a record whose own title closely agrees; 'matched_by' says how sure
+    that is -- 'title_search_exact', or 'title_search_probable' carrying a
+    warning in 'title_match' -- and a title nothing matches closely enough is
+    refused with the nearest candidates listed rather than guessed at. Read
+    'matched_by' before trusting anything downstream of it.
 
     direction: 'references' (what it cites), 'citations' (what cites it) or
     'both'. Walk references to find the primary source behind a claim; walk
@@ -848,7 +1125,7 @@ def trace_citation_network(
     max_records = max(1, min(int(max_records), 50))
     # Same parser as resolve_open_access_pdf. Two copies of identifier parsing is
     # how one gets fixed and the other quietly keeps getting it wrong.
-    work, matched_by, err = _resolve_work(identifier)
+    work, matched_by, err, info = _resolve_work(identifier)
     if err:
         return _error(err)
 
@@ -892,11 +1169,7 @@ def trace_citation_network(
             f"{max_records} most-cited were resolved. Raise max_records "
             f"(ceiling 50) to see more."
         )
-    if matched_by == "title_search":
-        notes.append(
-            "Matched by title search rather than by identifier. Confirm "
-            "'matched_work' is the paper you meant before relying on this graph."
-        )
+    notes.extend(_match_notes(matched_by, info))
 
     payload = {
         "matched_by": matched_by,
@@ -908,6 +1181,13 @@ def trace_citation_network(
         "citations": citations,
         "notes": notes,
     }
+    # The evidence behind the match travels with the result, so a reader three
+    # steps down the chain can see it was a title match and how close it was
+    # without re-running the lookup to find out.
+    if info.get("title_match"):
+        payload["title_match"] = info["title_match"]
+    if info.get("identifier_note"):
+        payload["identifier_note"] = info["identifier_note"]
     # Only the OpenAlex-derived parts are screened. 'notes' is our own prose, and
     # screening it would eventually flag this server for its own warnings.
     payload["content_safety"] = screen_json_payload({
@@ -999,57 +1279,284 @@ def _probe_url(url: str, timeout: int = 20) -> dict:
     return probe
 
 
+# A DOI suffix is not as tidy as the "10.NNNN/suffix" shorthand implies. Old Wiley
+# and IOP registrations genuinely contain angle brackets --
+# 10.1002/1097-0142(1991)068<1253::AID-CNCR2820680629 is a registered DOI -- so a
+# character class that stops at '<' returns a TRUNCATED DOI for a paper that
+# exists, and the lookup 404s. Angle brackets therefore stay inside the class,
+# and markup is handled by cutting at a tag start instead of by exclusion.
+_DOI_IN_TEXT = re.compile(r"10\.\d{4,9}/[^\s\"']+")
+_MARKUP_START = re.compile(r"</?[a-zA-Z]")
+# Punctuation that is almost always the end of the sentence rather than of the
+# DOI. Only stripped from the tail, so '::AID-CNCR' in the middle survives.
+_DOI_TRAILING = ".,;:)"
+
+
+def _extract_doi(text: str):
+    """Pull a DOI out of free text. Returns (doi, note); doi is None if absent.
+
+    The note is not decoration. Every judgement here is a guess about where the
+    identifier ends, and a silent guess is how a tool ends up confidently
+    describing the wrong paper -- so each one is reported upward instead.
+    """
+    match = _DOI_IN_TEXT.search(text)
+    if not match:
+        return None, ""
+    doi = match.group(0)
+    notes = []
+
+    # A DOI embedded in markup must not swallow the tag. Usually the closing
+    # quote stops the match for us; a bare 10.1/ab<def> has no quote to help.
+    tag = _MARKUP_START.search(doi)
+    if tag:
+        notes.append("cut at offset %d where something like an HTML tag begins "
+                     "(%r)" % (tag.start(), doi[tag.start():tag.start() + 12]))
+        doi = doi[:tag.start()]
+
+    # '#' and '?' are fragment and query delimiters. A lookup addresses the work,
+    # never a fragment of it, so they end the DOI. Silently dropping them is the
+    # dangerous version: '10.3390/app12031234#fig1' would answer about the whole
+    # article, which is a 200 and a real record and not what was asked.
+    cut = len(doi)
+    for delimiter in ("#", "?"):
+        at = doi.find(delimiter)
+        if at != -1 and at < cut:
+            cut = at
+    if cut < len(doi):
+        dropped, doi = doi[cut:], doi[:cut]
+        notes.append("dropped %r: a DOI lookup addresses the work, not a "
+                     "fragment or query of it" % dropped)
+
+    doi = doi.rstrip(_DOI_TRAILING)
+
+    # Angle brackets come in pairs in the DOIs that use them. An unbalanced one
+    # at the tail is prose -- "see 10.1234/foo> for details" -- not a suffix.
+    while doi and doi[-1] in "<>":
+        opposite = "<" if doi[-1] == ">" else ">"
+        if doi.count(doi[-1]) == doi.count(opposite):
+            break
+        doi = doi[:-1].rstrip(_DOI_TRAILING)
+
+    if not doi:
+        return None, "matched a DOI-shaped token that was nothing but punctuation"
+    return doi, "; ".join(notes)
+
+
+def _encode_lookup(lookup: str) -> str:
+    """Percent-encode an OpenAlex lookup segment so it addresses one work.
+
+    The lookup is interpolated into /works/<lookup>, so any character with
+    structural meaning in a URL changes WHICH WORK is fetched rather than causing
+    an error. requests leaves '#' and '?' alone inside a path -- both are in its
+    safe list -- so 'doi:10.3390/app12031234#fig1' went out with '#fig1' as a
+    fragment and OpenAlex answered about the parent article. That is the worst
+    shape of bug this server had: a 200, a plausible record, and the wrong one.
+
+    ':' and '/' stay literal because OpenAlex's path form is 'doi:10.NNNN/suffix'
+    and the slash there is part of the identifier's addressing, not noise.
+    """
+    return urllib.parse.quote(lookup, safe=":/")
+
+
 def _parse_identifier(cleaned: str):
     """
-    Map a free-form identifier to (OpenAlex lookup path, matched_by).
+    Map a free-form identifier to (OpenAlex lookup path, matched_by, note).
 
     A bare '1706.03762' is recognised as an arXiv id. It was not before, so the
     most natural thing to type fell through to a title search -- and OpenAlex
     search returns *something*, so the tool quietly answered about a different
     paper than the one asked for. A wrong answer with no warning is worse than an
     error, which is why this is parsed explicitly rather than left to fall back.
+
+    The returned path is already percent-encoded, so no caller has to remember to.
     """
-    doi_match = re.search(r"10\.\d{4,9}/[^\s\"'<>]+", cleaned)
-    if doi_match:
-        return f"doi:{doi_match.group(0).rstrip('.,;)')}", "doi"
+    doi, note = _extract_doi(cleaned)
+    if doi:
+        return _encode_lookup("doi:" + doi), "doi", note
 
     arxiv = re.search(
         r"(?:arXiv:|arxiv\.org/(?:abs|pdf)/)\s*(\d{4}\.\d{4,5})(?:v\d+)?",
         cleaned, re.IGNORECASE)
     if arxiv:
-        return f"doi:10.48550/arXiv.{arxiv.group(1)}", "arxiv_doi"
+        return (_encode_lookup("doi:10.48550/arXiv." + arxiv.group(1)),
+                "arxiv_doi", "")
 
     bare = re.fullmatch(r"(?:arXiv:)?\s*(\d{4}\.\d{4,5})(?:v\d+)?",
                         cleaned.strip(), re.IGNORECASE)
     if bare:
-        return f"doi:10.48550/arXiv.{bare.group(1)}", "arxiv_id"
+        return (_encode_lookup("doi:10.48550/arXiv." + bare.group(1)),
+                "arxiv_id", "")
 
-    return None, "title_search"
+    return None, "title_search", ""
+
+
+# A title search is a guess, and until now the guess was invisible. OpenAlex's
+# `search` matches full text as well as titles, so the top hit for a precise title
+# can be a paper that merely quotes the phrase. Accepting results[0] without
+# checking it meant the tool returned a real record about a different paper, with
+# a 200 behind it and nothing in the payload saying so.
+_TITLE_CONFIDENT = 0.92
+_TITLE_PLAUSIBLE = 0.60
+_TITLE_AMBIGUITY_MARGIN = 0.05
+# Under this many words, "every query word appears in the candidate" carries no
+# information -- 'deep learning' is contained in thousands of titles, and calling
+# one of them a confident match is exactly the bug this section exists to stop.
+_TITLE_MIN_TOKENS_FOR_CONTAINMENT = 4
+
+
+def _title_key(text: str) -> str:
+    """Case-and-punctuation-folded form used only to compare two titles."""
+    return " ".join(re.sub(r"[^a-z0-9 ]+", " ", (text or "").lower()).split())
+
+
+def _title_similarity(query: str, candidate: str) -> float:
+    """How much of the title that was asked for the candidate actually is.
+
+    Three measures, because each one fails alone. SequenceMatcher punishes word
+    order, and OpenAlex stores titles whose subtitle sits on the far side of a
+    colon. Jaccard rewards a candidate that shares every common word while being a
+    different paper. Containment covers the ordinary case of a query that is the
+    real title minus a trailing "(Revised)", and is withheld for short queries
+    where it would certify anything containing the words.
+    """
+    a, b = _title_key(query), _title_key(candidate)
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    tokens_a, tokens_b = set(a.split()), set(b.split())
+    shared = tokens_a & tokens_b
+    union = tokens_a | tokens_b
+    scores = [
+        difflib.SequenceMatcher(None, a, b).ratio(),
+        len(shared) / float(len(union)) if union else 0.0,
+    ]
+    if len(tokens_a) >= _TITLE_MIN_TOKENS_FOR_CONTAINMENT:
+        scores.append(0.97 * len(shared) / float(len(tokens_a)))
+    return max(scores)
 
 
 def _resolve_work(identifier: str, extra_select: str = ""):
-    """Turn a DOI / arXiv id / title into (work, matched_by, error)."""
+    """Turn a DOI / arXiv id / title into (work, matched_by, error, info).
+
+    matched_by is one of doi, arxiv_doi, arxiv_id, title_search_exact,
+    title_search_probable, or title_search when nothing resolved. The two
+    title_search_* values exist because "found by title" used to cover both "this
+    is certainly it" and "this is a guess", and a caller reading one could not
+    tell the other apart.
+
+    info carries what may be reported upward about how the match was made.
+    """
     cleaned = identifier.strip()
     if not cleaned:
-        return None, None, "Error: identifier is empty."
+        return None, None, "Error: identifier is empty.", {}
 
-    lookup, matched_by = _parse_identifier(cleaned)
+    lookup, matched_by, doi_note = _parse_identifier(cleaned)
     select = OPENALEX_SELECT + ",locations,referenced_works" + extra_select
+    info = {}
+    if doi_note:
+        info["identifier_note"] = doi_note
 
     if lookup:
-        work, err = _openalex_get(f"/works/{lookup}", {"select": select})
-        return work, matched_by, err
+        work, err = _openalex_get("/works/%s" % lookup, {"select": select})
+        return work, matched_by, err, info
 
+    # Ask for five rather than one. Deciding whether the top hit really is the
+    # paper named needs to know how far ahead of the runner-up it is, and
+    # per-page=1 discards the only evidence that would separate a clear match from
+    # two papers with nearly the same title.
     payload, err = _openalex_get(
-        "/works", {"search": cleaned, "per-page": "1", "select": select})
+        "/works", {"search": cleaned, "per-page": "5", "select": select})
     if err:
-        return None, "title_search", err
+        return None, "title_search", err, info
     results = (payload or {}).get("results", [])
     if not results:
         return None, "title_search", (
-            f"Error: OpenAlex found no work matching '{cleaned}'. "
-            f"Pass a DOI if you have one.")
-    return results[0], "title_search", None
+            "Error: OpenAlex found no work matching '%s'. "
+            "Pass a DOI if you have one." % cleaned), info
+
+    scored = [(_title_similarity(cleaned, (w or {}).get("display_name") or ""), w)
+              for w in results]
+    # Stable sort: an exact-tie run keeps the order OpenAlex ranked it in, so a
+    # tie does not silently promote a low-citation record over a real one.
+    scored.sort(key=lambda item: item[0], reverse=True)
+    best_score, best = scored[0]
+    best_name = (best or {}).get("display_name") or ""
+    runner_score = scored[1][0] if len(scored) > 1 else 0.0
+    runner_name = ((scored[1][1] or {}).get("display_name") or ""
+                   if len(scored) > 1 else "")
+
+    info["title_match"] = {
+        "queried": cleaned,
+        "matched_title": best_name,
+        "similarity": round(best_score, 3),
+        "runner_up_title": runner_name,
+        "runner_up_similarity": round(runner_score, 3),
+        "threshold_confident": _TITLE_CONFIDENT,
+        "threshold_plausible": _TITLE_PLAUSIBLE,
+    }
+
+    if best_score < _TITLE_PLAUSIBLE:
+        near = "; ".join("'%s' (%.2f)" % (_brief((w or {}).get("display_name")
+                                                 or "(untitled)", 80), score)
+                         for score, w in scored[:3])
+        return None, "title_search", (
+            "Error: no OpenAlex record is close enough to '%s' to be called the "
+            "same paper. The closest were: %s. This is a refusal rather than a "
+            "best guess -- OpenAlex matches full text as well as titles, so the "
+            "top hit for a phrase is often a paper that merely cites it. Pass a "
+            "DOI or an arXiv id to resolve it exactly." % (cleaned, near)), info
+
+    # Ambiguity means two DIFFERENT works that are hard to tell apart. OpenAlex
+    # stores popular papers more than once, and a live query for "Attention Is
+    # All You Need" returns two records with byte-identical titles -- either is
+    # the paper asked for, so calling that unresolvable would be noise dressed up
+    # as rigour. The duplication is still recorded rather than hidden.
+    same_title = bool(runner_name) and (
+        _title_key(runner_name) == _title_key(best_name))
+    ambiguous = ((best_score - runner_score) < _TITLE_AMBIGUITY_MARGIN
+                 and not same_title)
+    if same_title:
+        info["title_match"]["duplicate_records_with_same_title"] = True
+
+    if best_score >= _TITLE_CONFIDENT and not ambiguous:
+        return best, "title_search_exact", None, info
+
+    if ambiguous:
+        info["title_match"]["warning"] = (
+            "The top two records differ by less than %.2f on title similarity "
+            "('%s' vs '%s'), so which one is meant cannot be settled from the "
+            "title alone. A DOI would." % (_TITLE_AMBIGUITY_MARGIN,
+                                           _brief(best_name, 70),
+                                           _brief(runner_name, 70)))
+    else:
+        info["title_match"]["warning"] = (
+            "The best title match is only %.2f similar to what was asked, so this "
+            "may not be the paper meant. Check 'matched_work' before relying on "
+            "anything derived from it." % best_score)
+    return best, "title_search_probable", None, info
+
+
+def _match_notes(matched_by: str, info: dict) -> list:
+    """Notes describing how confidently an identifier resolved, shared by both
+    tools that resolve one. Two copies of this prose is how one tool starts
+    sounding certain about a guess that the other one flags as uncertain.
+    """
+    notes = []
+    if info.get("identifier_note"):
+        notes.append("The identifier was interpreted rather than taken verbatim: "
+                     "%s." % info["identifier_note"])
+    title = info.get("title_match") or {}
+    if matched_by == "title_search_exact":
+        notes.append(
+            "Resolved by title search, and the best record's title matches the "
+            "query closely (similarity %s of %s needed). That is still not an "
+            "identifier match -- a DOI is unambiguous where a title is not."
+            % (title.get("similarity"), _TITLE_CONFIDENT))
+    elif matched_by == "title_search_probable":
+        notes.append(title.get("warning") or
+                     "Matched by title search with only a loose title match.")
+    return notes
 
 
 @mcp.tool()
@@ -1067,8 +1574,13 @@ def resolve_open_access_pdf(identifier: str, verify: bool = True,
     that is meant to be downloaded", which is both faster and permitted.
 
     identifier: a DOI ('10.1038/nature12373' or a doi.org URL), an arXiv id
-    ('2105.04141' or an arxiv.org URL), or a bare title (falls back to the top
-    OpenAlex hit -- read 'matched_by' and 'matched_work' before trusting it).
+    ('2105.04141' or an arxiv.org URL), or a bare title. A title is matched only
+    when a record's own title closely agrees with it: 'matched_by' comes back
+    title_search_exact, title_search_probable (check 'title_match' and its
+    warning before trusting the graph), or the call is refused with the closest
+    candidates listed. OpenAlex matches full text as well as titles, so the top
+    hit for a phrase is often a paper that merely cites it -- this tool will not
+    pass that off as the paper you named.
 
     verify: probe each candidate for reachability and for actually being a PDF.
     Costs one request per candidate; set False to skip and take the metadata on
@@ -1121,7 +1633,7 @@ def resolve_open_access_pdf(identifier: str, verify: bool = True,
                           "value here is a local filesystem path."]},
         }, indent=2)
 
-    work, matched_by, err = _resolve_work(identifier)
+    work, matched_by, err, info = _resolve_work(identifier)
     if err:
         return _error(err)
     if not isinstance(work, dict) or not work.get("id"):
@@ -1188,9 +1700,7 @@ def resolve_open_access_pdf(identifier: str, verify: bool = True,
         "bot_wall_risk predicts which fetches a plain HTTP client is likely to "
         "lose, so the cheap and permitted copies are tried first.",
     ]
-    if matched_by == "title_search":
-        notes.append("Matched by title search rather than by identifier. Confirm "
-                     "'matched_work' is the paper you meant.")
+    notes.extend(_match_notes(matched_by, info))
     if len(candidates) > max_candidates:
         notes.append(f"{len(candidates)} locations exist; only the "
                      f"{max_candidates} best-ranked were returned. Raise "
@@ -1229,6 +1739,10 @@ def resolve_open_access_pdf(identifier: str, verify: bool = True,
                       "No verified PDF URL. Read the notes before giving up on "
                       "the paper, and do not retry the publisher directly."),
     }
+    if info.get("title_match"):
+        payload["title_match"] = info["title_match"]
+    if info.get("identifier_note"):
+        payload["identifier_note"] = info["identifier_note"]
     # Source names and licence labels come from OpenAlex and ultimately from the
     # depositing repository, so they are remote strings like any other.
     payload["content_safety"] = screen_json_payload({

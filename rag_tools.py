@@ -77,6 +77,7 @@ import policy_guard  # noqa: E402
 from mcp.server.mcpserver import MCPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _mcp_config  # noqa: E402
 import _rag_config  # noqa: E402
 import rag_rules  # noqa: E402
 
@@ -430,9 +431,14 @@ _CFG_CACHE = {"key": None, "cfg": None}
 
 def get_config():
     """(config, None) or (None, error). Re-reads when the file changes on disk,
-    so hand-editing rag_config.json takes effect without restarting the server."""
-    path = os.environ.get("RAG_CONFIG", "").strip() or \
-        os.path.join(HERE, "rag_config.json")
+    so hand-editing mcp_config.json takes effect without restarting the server.
+
+    The path comes from _mcp_config.config_path rather than a hand-spelled join,
+    so MCP_CONFIG, the deprecated RAG_CONFIG, and a leftover rag_config.json all
+    resolve here exactly as they do in every other server. Two loaders that
+    disagree about which file wins is how an edit appears to do nothing.
+    """
+    path, _source, _note = _mcp_config.config_path()
     try:
         key = (path, os.path.getmtime(path))
     except OSError as exc:

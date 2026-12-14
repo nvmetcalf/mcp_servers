@@ -765,9 +765,9 @@ DEFAULT_NOISE_PNG = "noise_map.png"
 
 def _configured_output(key, requested, built_in_default):
     """Where a tool writes: explicit argument first, then tool_outputs.<key>
-    from rag_config.json, then this server's built-in default.
+    from mcp_config.json, then this server's built-in default.
 
-    Guarded function-local import: rag_config.json belongs to rag-tools and
+    Guarded function-local import: mcp_config.json belongs to rag-tools and
     this server must boot without it, so a missing or broken config falls back
     to exactly the path used before the key existed. A relative configured
     value resolves against paths.workspace_root, NOT the process working
@@ -795,7 +795,7 @@ def synthesize_procedural_noise_texture(
     Write a deterministic fBm value-noise map to disk (PNG, NPY, CSV or JSON).
 
     output_path empty (the default) uses tool_outputs.noise_png from
-    rag_config.json when set, else noise_map.png.
+    mcp_config.json when set, else noise_map.png.
 
     The original claimed "deterministic" while calling
     np.random.seed(int(time.time()) % 10000) -- different output every run, and

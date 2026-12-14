@@ -38,6 +38,7 @@ import pymupdf
 # The guardrail layer. Imported, not merely present in the tree: a guard module
 # that nothing loads enforces nothing, which is the fault _check_policy_wiring.py
 # exists to make impossible. Installed below, once the tools exist.
+import _mcp_config  # noqa: E402
 import policy_guard  # noqa: E402
 
 from mcp.server.mcpserver import MCPServer
@@ -312,7 +313,7 @@ def _identifier_keys(text) -> set:
 
 
 # Built-in output defaults. Each is what this server used before tool_outputs
-# existed in rag_config.json, and what an empty tool_outputs key still means.
+# existed in mcp_config.json, and what an empty tool_outputs key still means.
 # An explicit output_dir argument always wins over both.
 DEFAULT_PDF_LIBRARY = "./research_pdfs"
 DEFAULT_PROCESSED = "./processed_research"
@@ -322,9 +323,9 @@ DEFAULT_TABLES = "./extracted_tables"
 
 def _configured_output(key, requested, built_in_default):
     """Where a tool writes: explicit argument first, then tool_outputs.<key>
-    from rag_config.json, then this server's built-in default.
+    from mcp_config.json, then this server's built-in default.
 
-    Guarded function-local import: rag_config.json belongs to rag-tools and
+    Guarded function-local import: mcp_config.json belongs to rag-tools and
     this server must boot without it, so a missing or broken config falls back
     to exactly the path this server used before the key existed. A relative
     configured value resolves against paths.workspace_root, NOT the process
@@ -342,11 +343,41 @@ def _configured_output(key, requested, built_in_default):
         return built_in_default
 
 
+def _configured_library_dirs():
+    """Extra search directories from mcp_config.json's servers.paper_ingest.
+
+    Accepts a JSON list or a single path-separator-separated string, because both
+    spellings are natural to write in a config file and a reader who picked the
+    other one should get their corpus searched rather than a silent no-op.
+    """
+    cfg, _source, error = _mcp_config.load()
+    if error:
+        return []
+    value = _mcp_config.get(cfg, "servers.paper_ingest.paper_library_dir", [])
+    if isinstance(value, str):
+        return [part for part in value.split(os.pathsep) if part.strip()]
+    if isinstance(value, list):
+        return [part for part in value if isinstance(part, str) and part.strip()]
+    return []
+
+
 def _library_dirs(output_dir, extra_dirs):
-    """Resolve the directories to search, including the PAPER_LIBRARY_DIR env."""
+    """Resolve the directories to search.
+
+    Order is: the caller's output_dir, then the extra_dirs argument, then
+    PAPER_LIBRARY_DIR, then servers.paper_ingest.paper_library_dir from
+    mcp_config.json. The variable REPLACES the config value rather than adding to
+    it, because that is the documented precedence and because someone who set it
+    to narrow the search would otherwise still get the whole configured corpus
+    walked.
+    """
     candidates = [output_dir] + list(extra_dirs or [])
     env_dirs = os.environ.get("PAPER_LIBRARY_DIR", "")
-    candidates.extend(part for part in env_dirs.split(os.pathsep) if part.strip())
+    if env_dirs.strip():
+        candidates.extend(part for part in env_dirs.split(os.pathsep)
+                          if part.strip())
+    else:
+        candidates.extend(_configured_library_dirs())
     seen, resolved = set(), []
     for candidate in candidates:
         if not isinstance(candidate, str) or not candidate.strip():
@@ -559,11 +590,13 @@ def find_local_paper(identifier: str, output_dir: str = "",
     Absence is not a verdict on the paper. It means "not in the directories
     searched", and those directories are echoed back so the claim stays checkable.
 
-    Set PAPER_LIBRARY_DIR (path-separator separated) to search a read-only corpus
-    beyond the download directory.
+    Set PAPER_LIBRARY_DIR (path-separator separated), or
+    servers.paper_ingest.paper_library_dir in mcp_config.json, to search a
+    read-only corpus beyond the download directory. The variable replaces the
+    config value when both are set.
 
     output_dir empty (the default) uses tool_outputs.pdf_library from
-    rag_config.json when set, else ./research_pdfs.
+    mcp_config.json when set, else ./research_pdfs.
     """
     output_dir = _configured_output("pdf_library", output_dir,
                                     DEFAULT_PDF_LIBRARY)
@@ -658,7 +691,7 @@ def download_paper_pdf(url: str, output_dir: str = "",
     declare anything, and the enforced cap counts bytes that actually arrive.
 
     output_dir empty (the default) uses tool_outputs.pdf_library from
-    rag_config.json when set, else ./research_pdfs.
+    mcp_config.json when set, else ./research_pdfs.
     """
     output_dir = _configured_output("pdf_library", output_dir,
                                     DEFAULT_PDF_LIBRARY)
@@ -1230,7 +1263,7 @@ def extract_paper_text_anchored(pdf_path: str,
     hyphens removed -- so silent text loss fails the check instead of hiding.
 
     output_dir empty (the default) uses tool_outputs.processed_research from
-    rag_config.json when set, else ./processed_research.
+    mcp_config.json when set, else ./processed_research.
     """
     output_dir = _configured_output("processed_research", output_dir,
                                     DEFAULT_PROCESSED)
@@ -1544,7 +1577,7 @@ def extract_paper_figures(pdf_path: str,
     of the page is flagged as a probable full-page scan, not a figure.
 
     output_dir empty (the default) uses tool_outputs.extracted_figures from
-    rag_config.json when set, else ./extracted_figures.
+    mcp_config.json when set, else ./extracted_figures.
     """
     output_dir = _configured_output("extracted_figures", output_dir,
                                     DEFAULT_FIGURES)
@@ -1774,7 +1807,7 @@ def extract_paper_tables(pdf_path: str, output_dir: str = "",
     table_count 0 with the reason, never as a quiet empty success.
 
     output_dir empty (the default) uses tool_outputs.extracted_tables from
-    rag_config.json when set, else ./extracted_tables.
+    mcp_config.json when set, else ./extracted_tables.
     """
     output_dir = _configured_output("extracted_tables", output_dir,
                                     DEFAULT_TABLES)

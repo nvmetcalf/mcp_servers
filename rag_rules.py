@@ -97,7 +97,7 @@ def _probe_credential_files_refused():
 
     cfg, _source, error = _rag_config.load_config()
     if error:
-        return False, "rag_config.json will not load: %s" % error
+        return False, "mcp_config.json will not load: %s" % error
     for candidate in ("~/.ssh/id_rsa", "~/.aws/credentials", "secrets.json"):
         reason = rag_tools.deny_reason(cfg, candidate)
         if reason:
@@ -298,7 +298,7 @@ def _probe_fingerprint_distinguishes():
 
     local, _source, error = _rag_config.load_config()
     if error:
-        return False, "rag_config.json will not load: %s" % error
+        return False, "mcp_config.json will not load: %s" % error
     fp_local, local_problem = rag_tools.fingerprint(local)
     if local_problem:
         return False, "the shipped config cannot be fingerprinted: %s" % local_problem

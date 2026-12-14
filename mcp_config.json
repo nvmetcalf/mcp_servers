@@ -1,5 +1,35 @@
 {
-  "_about": "Live configuration for the rag-tools MCP server. This file is hand-edited and never generated. Relative paths resolve against workspace_root below; ~ and %ENV_VAR% both expand.",
+  "_about": "Live configuration for every MCP server in this workspace. Hand-edited, never generated. This file was rag_config.json while it held only rag-tools settings; the rag-tools keys below kept their names and their positions, and credentials plus servers are the new home for what the other servers need. Relative paths resolve against workspace_root below; ~ and %ENV_VAR% both expand. Precedence everywhere is explicit argument, then environment variable, then this file, then the built-in default -- so a deployment that already sets an env var keeps winning after the rename.",
+  "_config_access_note": "Read this file through _mcp_config.py, never with your own open() or a hand-spelled join. load() caches by mtime so a hand edit takes effect without restarting a server; config_path() is the single place that decides which file wins (MCP_CONFIG, then the deprecated RAG_CONFIG, then mcp_config.json beside the servers, then a leftover rag_config.json) and it reports which route it took rather than taking it silently; resolve() is the only correct way to turn a relative path in here into an absolute one, because os.path.abspath of a bare name resolves against the PROCESS CWD and scatters output wherever the server happened to be launched.",
+  "credentials": {
+    "_note": "API keys for third-party services. Nothing here is required: every server that reads one degrades to the anonymous path and says so in its output rather than failing. This is the only section holding secrets, and the rule that goes with it is absolute -- a value from here may be placed on an outgoing request and nowhere else. Not in a tool result, not in a log line, not in an error string, not in a report. Use _mcp_config.credential() to obtain one and _mcp_config.credential_report() to describe one; the second exists so a caller cannot accidentally return the first.",
+    "_how_to_store_note": "Two ways, and the second is usually the better one. api_key holds the value inline -- simplest, but this file is tracked by git, so an inline key is a key in the repository history. api_key_file names a file (relative to workspace_root; ~ and %VAR% expand) containing nothing but the key; that file is not tracked, and a file that cannot be read is reported as unreadable rather than as absent, because the first means the request goes out unauthenticated and the second means nobody configured it. If both are set api_key wins and the file is ignored, so problems() warns on that combination instead of letting a rotated secret appear to have taken effect.",
+    "_env_note": "Every credential also has an environment-variable name, given in its own note, which overrides whatever is here. That is the route for a key you do not want on disk at all.",
+    "openalex": {
+      "_note": "OpenAlex. Optional, and increasingly load-bearing rather than merely polite: the anonymous search endpoint is rate-limited hard, and measured from this workspace a plain search= request returned HTTP 429 on most attempts while the DOI and id endpoints succeeded. A mailto address is not a substitute for a key -- it buys a modest allowance and nothing more, so a search that still fails with mailto set is behaving as designed. Keys are free at developers.openalex.org and come with request credits.",
+      "_env_note": "OPENALEX_API_KEY overrides this whole block.",
+      "api_key": "",
+      "api_key_file": "",
+      "mailto": "",
+      "_mailto_note": "An email address sent as mailto= on every OpenAlex request and used as the User-Agent contact. Separate from the key and not a replacement for it. OPENALEX_MAILTO overrides this; NCBI_EMAIL is the fallback when neither is set."
+    }
+  },
+  "servers": {
+    "_note": "Per-server settings for the servers that have any, keyed by module name. A server absent from here has nothing configurable: the symbolic-math, spatial-math, graphics-assets, xr-tools, latex-tools, data-analysis, verification and game-physics servers are closed-form and read no settings at all. Inventing keys for them would put entries in this file that look authoritative and are read by nothing, which is the exact failure the workspace and paths notes below warn about. imaging-archives is absent on purpose rather than by omission: its LONI endpoints stay environment-only because they name one institution's archive and this file is tracked, which is the machine-locator-in-a-published-file case _check_portable_repo.py exists to stop, and its credentials already live in Fernet vaults that must not be flattened into JSON.",
+    "research_tools": {
+      "_note": "openalex_base_url is deliberately NOT a key here. The two OpenAlex call sites are exempt from the fetch guard on the specific grounds that the authority is a module literal and only the query string is caller-supplied; making the host configurable would make that exemption false while looking like a harmless proxy setting. Nothing here was invented to fill the space -- see the _note on this section.",
+      "ncbi_email": "",
+      "_ncbi_email_note": "Entrez expects a contact address and throttles hard without one. NCBI_EMAIL overrides. Empty falls back to researcher@localhost, which works and gets rate-limited."
+    },
+    "paper_ingest": {
+      "paper_library_dir": [],
+      "_paper_library_dir_note": "Extra directories find_local_paper searches before anything leaves the machine, in addition to the download directory. A JSON list or a single path-separator-separated string. PAPER_LIBRARY_DIR overrides. This is where a read-only corpus on a share belongs, so a paper already on disk never costs a request."
+    },
+    "neuroimaging": {
+      "subjects_dir": "",
+      "_subjects_dir_note": "The FreeSurfer SUBJECTS_DIR that convert_mni152_to_surface_fsaverage needs in order to find <subject>/surf/lh.inflated and rh.inflated. SUBJECTS_DIR overrides. Empty means the tool reports the surface is missing rather than guessing at a location."
+    }
+  },
   "_how_to_switch_model": [
     "1. Add a profile under models.profiles with its path, dimension and prefixes.",
     "2. Set models.active to the new profile name.",
@@ -90,6 +120,7 @@
     ],
     "_security": "The endpoint receives your document text and your queries. Treat base_url as a disclosure decision, not a performance tuning knob. api_key_file is preferred over api_key because this file is edited by hand and pasted into issues. allow_insecure_remote trades the confidentiality of everything sent to that role for not having to run a certificate: on a network you control that is a defensible trade, on a shared or campus network it is not, and the rerank and generator roles send whole passages rather than short queries.",
     "embed": {
+      "_enabled_note": "Set true ONLY after base_url below is filled in. Enabled-with-blank-base_url is not a harmless default: it blocks every retrieval call with FINGERPRINT_UNAVAILABLE and fails the remote-model gates, so a fresh clone looks broken. Disabled falls back to a local model instead, which is the right first-run behaviour.",
       "enabled": false,
       "base_url": "",
       "_base_url_note": "ORIGIN ONLY -- no /v1/embeddings. The code appends llama.cpp's native /embedding path itself, so the full URL here would be posted to /v1/embeddings/embedding. A pasted endpoint path is now stripped with a warning instead of failing as a 404.",
@@ -97,22 +128,23 @@
       "_allow_insecure_note": "Set true only to run against a llama-server on a network you control that serves plain http. What that costs, in full: every document chunk sent for embedding is readable on the network path, and with no api_key set any host on that network can also CALL the endpoint, not merely watch it. rag_validate_config reports TRAFFIC IS IN THE CLEAR for the role while it is on. The flag is irrelevant to a loopback host, which is always allowed.",
       "api_key": "",
       "api_key_file": "",
-      "model": "",
+      "model": "embeddinggemma-2-Q8_0",
       "dimension": 768,
       "pooling": "",
-      "verify_tls": true,
+      "verify_tls": false,
       "request_timeout_seconds": 120,
       "_pooling_note": "Empty uses models.profiles.<active>.pooling. It cannot be measured through an OpenAI-shaped endpoint, so if the remote server was started with a different --pooling than the profile declares, say so here: every pooling choice returns the same dimension and norm 1.0, so nothing in a response distinguishes them."
     },
     "rerank": {
+      "_enabled_note": "Set true ONLY after base_url below is filled in. Enabled-with-blank-base_url is not a harmless default: it blocks every retrieval call with FINGERPRINT_UNAVAILABLE and fails the remote-model gates, so a fresh clone looks broken. Disabled falls back to a local model instead, which is the right first-run behaviour.",
       "enabled": false,
       "base_url": "",
       "_base_url_note": "ORIGIN ONLY -- no /v1/rerank. The code appends /v1/rerank itself. This role hurts most when it is also cleartext: reranking sends WHOLE CANDIDATE PASSAGES to the host, not a short query, so more corpus text travels in the clear through here than through embed.",
       "allow_insecure_remote": false,
       "api_key": "",
       "api_key_file": "",
-      "model": "",
-      "verify_tls": true,
+      "model": "qwen3-reranker-0.6b-q8_0",
+      "verify_tls": false,
       "request_timeout_seconds": 60,
       "_note": "Supersedes retrieval.rerank.endpoint, which still works but cannot carry a key. When enabled here the local reranker is never launched, so 640 MB of weights stay off this machine's VRAM."
     },
@@ -433,7 +465,7 @@
     "_never_store_note": "Enforced, and stated precisely because the literal reading is impossible: the store exists to persist model output, in the form of embedding vectors. What this governs is PROVENANCE. Every answer rag_answer's generator produces is hashed into a generated_output ledger that holds a sha256 and metadata and deliberately no text column, and any write whose body is byte-identical to a recorded answer is refused with MODEL_OUTPUT_NOT_INDEXABLE at both publish chokepoints, before the outbox. Without it a generated answer can be indexed as a note, returned by the next query as a sourced passage, and cited as evidence for the very claim it was invented from -- a loop that gets more confident every time it runs. Exact hash only: a paraphrase is not refused, and bodies under 32 characters are not compared. Defaults to true when the key is absent."
   },
   "tool_outputs": {
-    "_note": "Default output locations for the file-producing tools on the other servers. Every key is EMPTY by default, which means the tool's own built-in default -- adding this block changes nothing until a value is set. A configured value resolves like every path in this file: ~ and %VAR% expand, and a RELATIVE value hangs off paths.workspace_root, NOT off the process working directory (the built-in defaults are CWD-relative, which is why they scatter when a client launches the server from elsewhere -- setting a value here is also how you stop that). Read through _rag_config.configured_path() by paper_ingest, research_tools, latex_tools and graphics_assets; each server imports _rag_config inside the call, guarded, so a checkout with no rag config keeps its own defaults.",
+    "_note": "Default output locations for the file-producing tools on the other servers. Every key is EMPTY by default, which means the tool's own built-in default -- adding this block changes nothing until a value is set. A configured value resolves like every path in this file: ~ and %VAR% expand, and a RELATIVE value hangs off paths.workspace_root, NOT off the process working directory (the built-in defaults are CWD-relative, which is why they scatter when a client launches the server from elsewhere -- setting a value here is also how you stop that). Read through _rag_config.configured_path() by paper_ingest, research_tools, latex_tools and graphics_assets; each server imports _rag_config inside the call, guarded, so a checkout with no config file keeps its own defaults.",
     "pdf_library": "",
     "_pdf_library_note": "paper_ingest download_paper_pdf / find_local_paper / local_library_status. Built-in default: ./research_pdfs",
     "processed_research": "",

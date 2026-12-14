@@ -280,9 +280,12 @@ Everything disposable lives in `_scratch/`. Nothing outside it is disposable.
   OpenAlex: `direction='references'` for what it cites, `'citations'` for what
   cites it. Use references to chase a claim back to its primary source, and
   citations to check whether a result was replicated or contradicted. Metadata
-  only, so fetch the paper itself with `extract_full_webpage_content`. When
-  `matched_by` comes back `title_search` instead of `doi`, confirm `matched_work`
-  is the paper you meant before trusting the graph.
+  only, so fetch the paper itself with `extract_full_webpage_content`. A bare
+  title resolves only against a record whose own title closely agrees with it.
+  When 'matched_by' comes back 'title_search_probable', read its warning in
+  'title_match' before trusting the graph; when the call is refused, the nearest
+  candidates are listed and re-running it will not produce a different guess --
+  supply a DOI instead.
 - Cite the URL or DOI a tool actually returned. Never cite a source you did not
   retrieve.
 

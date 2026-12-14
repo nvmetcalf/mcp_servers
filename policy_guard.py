@@ -176,16 +176,16 @@ def _resolved_dirs():
     of network shares applies here too -- a hash-chained append-only log over SMB
     is a chain that forks under contention.
 
-    Resolved through _rag_config rather than a hand-spelled path, because a bare
+    Resolved through _mcp_config rather than a hand-spelled path, because a bare
     relative name resolves against the process CWD and scatters files wherever a
-    server happened to be launched. If rag_config.json is absent the fallback is
+    server happened to be launched. If mcp_config.json is absent the fallback is
     inside the repo, so a checkout with no RAG setup still enforces.
 
     MCP_POLICY_DIR (and optionally MCP_POLICY_PROPOSALS, then MCP_POLICY_KEY)
     redirect the whole footprint elsewhere. That is a test seam, and it is also
     the supported way to run a second, isolated enforcement domain on the same
     machine; it is honoured before the config is read so a test cannot be
-    silently overridden by whatever rag_config.json says.
+    silently overridden by whatever mcp_config.json says.
     """
     override = (os.environ.get("MCP_POLICY_DIR") or "").strip()
     if override:
@@ -195,24 +195,28 @@ def _resolved_dirs():
     local_fallback, shared_fallback = _fallback_dirs()
 
     try:
-        import _rag_config
-    except ImportError as exc:  # no rag config here; the fallback still enforces
+        import _mcp_config
+    except ImportError as exc:  # no config here; the fallback still enforces
         return local_fallback, shared_fallback, (
-            "policy_guard could not import _rag_config (%s: %s); using the "
+            "policy_guard could not import _mcp_config (%s: %s); using the "
             "in-repo policy directory" % (type(exc).__name__, exc))
+    # _mcp_config rather than _rag_config on purpose. _rag_config imports
+    # gpu_plan, which probes nvidia-smi, so a guardrail whose whole job is to
+    # still enforce when everything else has failed was depending on a GPU probe
+    # to find its own directory. _mcp_config is stdlib-only.
     try:
-        cfg, _source, err = _rag_config.load_config()
+        cfg, _source, err = _mcp_config.load()
     except Exception as exc:  # noqa: BLE001 - a broken config must not kill a server
         return local_fallback, shared_fallback, (
-            "rag_config.json could not be read (%s: %s); using the in-repo "
+            "mcp_config.json could not be read (%s: %s); using the in-repo "
             "policy directory" % (type(exc).__name__, exc))
     if err:
         return local_fallback, shared_fallback, err
     co = (cfg or {}).get("collaboration", {}) or {}
     local = (co.get("local_index_dir") or "").strip()
     shared = (co.get("shared_dir") or "").strip()
-    base = _rag_config.resolve(cfg, local) if local else local_fallback
-    proposals = (os.path.join(_rag_config.resolve(cfg, shared),
+    base = _mcp_config.resolve(cfg, local) if local else local_fallback
+    proposals = (os.path.join(_mcp_config.resolve(cfg, shared),
                               "policy_proposals")
                  if shared else shared_fallback)
     return base, proposals, ""

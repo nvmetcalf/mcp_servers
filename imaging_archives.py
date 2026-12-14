@@ -66,10 +66,10 @@ mcp = MCPServer("imaging-archives")
 # stale XNAT password can never be replayed against LONI.
 #
 # The three locations are overridable through security.archive_credentials in
-# rag_config.json. The DEFAULT_* literals are what every machine used before
+# mcp_config.json. The DEFAULT_* literals are what every machine used before
 # those keys existed, and what an empty or absent key still means, so adding
 # the config changed no behaviour while the values stayed empty. Resolution is
-# per call, not at import: rag_config.json can be edited while the server
+# per call, not at import: mcp_config.json can be edited while the server
 # runs, and this server must boot on a machine with no rag config at all --
 # which is why _rag_config is imported inside the resolver, guarded, and never
 # at module scope (a module-scope import of a project-local file once killed a

@@ -1,20 +1,25 @@
-"""Resolve and validate rag_config.json, and print the llama-server command line.
+"""Resolve and validate mcp_config.json, and print the llama-server command line.
 
 This exists so that "I can edit a JSON file to point at my own model and store"
 is a demonstrated property rather than a claim. It performs the same resolution
-the server will perform: RAG_CONFIG override, ~ and %VAR% expansion, relative
+the server will perform: MCP_CONFIG override, ~ and %VAR% expansion, relative
 paths against workspace_root, per-platform binary choice, and the active model
 profile. It writes nothing.
+
+Loading and path resolution live in _mcp_config, because that file is now the
+workspace-wide config and every server has to resolve it the same way; this
+module keeps the rag-tools-specific half -- model profiles, binaries, the device
+policy, remote endpoints, validation and the command line.
 """
 
 import io
-import json
 import os
 import platform
 import re
 import sys
 import urllib.parse
 
+import _mcp_config
 import gpu_plan
 
 # Force UTF-8 on the console, because on Windows the default code page is cp1252
@@ -75,41 +80,24 @@ KEYS_THAT_DOCUMENT = ("_note", "_notes", "_about", "_how_to", "_example")
 
 
 def load_config(path=None):
-    """Return (config, path_used, None) or (None, None, error)."""
-    explicit = path or os.environ.get("RAG_CONFIG", "").strip()
-    if explicit:
-        chosen = os.path.abspath(os.path.expanduser(expand(explicit)))
-        if not os.path.isfile(chosen):
-            return None, None, "RAG_CONFIG points at no file: %s" % chosen
-        source = "RAG_CONFIG environment variable"
-    else:
-        chosen = os.path.join(HERE, "rag_config.json")
-        source = "default location next to the server"
-        if not os.path.isfile(chosen):
-            return None, None, "no rag_config.json at %s" % chosen
-    try:
-        with io.open(chosen, encoding="utf-8-sig") as handle:
-            return json.load(handle), source, None
-    except ValueError as exc:
-        return None, None, "%s is not valid JSON: %s" % (chosen, exc)
+    """Return (config, source_description, None) or (None, None, error).
+
+    Delegates to _mcp_config so there is one loader for the workspace rather than
+    two that can drift apart on exactly the questions that matter -- which file
+    wins, and what happens when it is missing. The rag-tools name is kept because
+    a dozen call sites use it; the behaviour is _mcp_config.load's.
+    """
+    return _mcp_config.load(path)
 
 
 def expand(text):
     """Expand ~ and both %VAR% (Windows) and $VAR/'' (posix) forms."""
-    if not isinstance(text, str):
-        return text
-    return os.path.expandvars(os.path.expanduser(text))
+    return _mcp_config.expand(text)
 
 
 def resolve(cfg, text):
     """Relative paths hang off workspace_root, which defaults to this repo."""
-    text = expand(text or "")
-    if not text:
-        return ""
-    if os.path.isabs(text):
-        return os.path.normpath(text)
-    root = (cfg.get("paths", {}) or {}).get("workspace_root") or HERE
-    return os.path.normpath(os.path.join(expand(root), text))
+    return _mcp_config.resolve(cfg, text)
 
 
 def configured_path(dotted, fallback):
@@ -122,7 +110,7 @@ def configured_path(dotted, fallback):
     an unreadable config, or a config file that does not exist all return
     `fallback` expanded -- which is exactly the behaviour the owning server had
     before any key existed. That is the contract: adding a key to
-    rag_config.json must never change what a server does while the key is
+    mcp_config.json must never change what a server does while the key is
     empty, and a server with no rag config at all must keep booting.
 
     Never raises. Callers still wrap the IMPORT of this module in try/except,
@@ -286,7 +274,7 @@ def build_rerank_argv(cfg, device=None):
 # Each model RAG uses -- embedder, reranker, generator -- can be served from
 # another machine instead of being launched locally. The point is not
 # convenience: a laptop cannot hold three GGUF processes and one GPU box can, and
-# the alternative to this feature is people pointing rag_config.json at a bare
+# the alternative to this feature is people pointing mcp_config.json at a bare
 # http:// LAN address with no key, which is exactly the unauthenticated indexing
 # endpoint llama-server warns about on startup. So the remote path is the
 # STRICTER path, not the escape hatch: https is required off-loopback UNLESS the

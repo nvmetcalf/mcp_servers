@@ -53,6 +53,7 @@ from concurrent.futures import ThreadPoolExecutor
 # The guardrail layer. Imported, not merely present in the tree: a guard module
 # that nothing loads enforces nothing, which is the fault _check_policy_wiring.py
 # exists to make impossible. Installed below, once the tools exist.
+import _mcp_config  # noqa: E402
 import policy_guard  # noqa: E402
 
 from mcp.server.mcpserver import MCPServer
@@ -268,7 +269,7 @@ OPTIONAL_BINARIES = {
     # The embedding daemon. Absent reads as degraded, not broken: keyword search,
     # chunking, indexing, the shared log and every collaboration tool still
     # answer, and only vector search loses. The GGUF it loads is named in
-    # rag_config.json, and rag_health_check reports MODEL_MISSING when that path
+    # mcp_config.json, and rag_health_check reports MODEL_MISSING when that path
     # does not resolve -- which is why the binary is optional here and the model
     # path is not a capability this report has to duplicate.
     "llama-server": ("rag-tools",
@@ -345,23 +346,45 @@ def _archive_credential_path(which, default_path):
     except Exception:  # noqa: BLE001 - the default is the honest fallback
         return os.path.abspath(os.path.expanduser(default_path))
 
-# Presence only -- the values are never read into the response.
+# Presence only -- the values are never read into the response. The same is true
+# of a key listed here: this table records that a variable is set, and the report
+# says so as a boolean.
+#
+# Most of these now have an equivalent in mcp_config.json. The variable wins,
+# which is the workspace precedence rule, and both routes are named in each
+# description because someone reading a report that says "SUBJECTS_DIR: not set"
+# needs to know the config key is the other way to satisfy it.
 ENVIRONMENT_VARIABLES = {
     "SUBJECTS_DIR": ("neuroimaging", "FreeSurfer subjects directory, needed "
-                     "by convert_mni152_to_surface_fsaverage"),
+                     "by convert_mni152_to_surface_fsaverage; overrides "
+                     "servers.neuroimaging.subjects_dir in mcp_config.json"),
     "NCBI_EMAIL": ("research-tools", "contact address sent to NCBI Entrez; "
-                   "NCBI asks for one and throttles callers who omit it"),
-    "OPENALEX_MAILTO": ("research-tools", "moves OpenAlex traffic onto the "
-                        "polite queue instead of the shared open one"),
+                   "NCBI asks for one and throttles callers who omit it. "
+                   "Overrides servers.research_tools.ncbi_email"),
+    "OPENALEX_MAILTO": ("research-tools", "an email address sent as mailto= on "
+                        "OpenAlex requests. It marks the request as coming from "
+                        "a known contact and earns a modest allowance on the "
+                        "anonymous queue -- it is NOT a separate faster queue, "
+                        "and it does not prevent HTTP 429 under load, which a "
+                        "key does. Overrides credentials.openalex.mailto"),
+    "OPENALEX_API_KEY": ("research-tools", "OpenAlex API key, the authenticated "
+                         "path. Anonymous searches are rate-limited hard and "
+                         "return 429 often enough to look like an empty index. "
+                         "Overrides credentials.openalex.api_key and "
+                         "api_key_file in mcp_config.json"),
     "PAPER_LIBRARY_DIR": ("paper-ingest", "extra read-only directories that "
                           "find_local_paper searches before anything is "
-                          "downloaded; path-separator separated"),
-    "RAG_CONFIG": ("rag-tools", "path to the rag-tools JSON config holding the "
-                    "shared corpus directory, the local index location, the "
-                    "GGUF model and the llama-server endpoint. Unset means the "
-                    "server falls back to rag_config.json beside itself, which "
-                    "is the normal case; it is an override for running a second, "
-                    "isolated store, not something that needs setting to work"),
+                          "downloaded; path-separator separated, and it replaces "
+                          "servers.paper_ingest.paper_library_dir rather than "
+                          "adding to it"),
+    "MCP_CONFIG": ("all servers", "path to mcp_config.json, the workspace-wide "
+                   "config holding every server's paths, addresses and "
+                   "credentials. Unset means the file beside the servers, which "
+                   "is the normal case; it is an override for running against an "
+                   "isolated config, not something that needs setting to work"),
+    "RAG_CONFIG": ("rag-tools", "DEPRECATED name for MCP_CONFIG, still honoured. "
+                   "The file it pointed at was rag_config.json and is now "
+                   "mcp_config.json; setting both makes MCP_CONFIG win"),
     "LONI_LOGIN_URL": ("imaging-archives", "LONI IDA login endpoint; must be "
                        "https, and the tools refuse to guess it"),
     "LONI_DOWNLOAD_URL_TEMPLATE": ("imaging-archives", "download URL template "
@@ -450,10 +473,39 @@ def report_environment_capabilities() -> str:
     offline = sorted(k for k, v in credentials.items()
                      if k.endswith(".enc") and not v["present"])
 
+    # Which config file this workspace is really reading, and what is wrong with
+    # it. Worth reporting now that the answer is not just the filename: a leftover
+    # rag_config.json still loads, a deprecated RAG_CONFIG still beats the default,
+    # and either route means an edit to mcp_config.json silently does nothing.
+    config_path, config_source, config_route_note = _mcp_config.config_path()
+    config_cfg, _config_src, config_error = _mcp_config.load()
+    if config_error:
+        config_errors, config_warnings = [config_error], []
+    else:
+        config_errors, config_warnings = _mcp_config.problems(config_cfg)
+    config_report = {
+        "path": config_path,
+        "exists": os.path.isfile(config_path),
+        "source": config_source,
+        "route_note": config_route_note,
+        "loaded": config_error is None,
+        "errors": config_errors,
+        "warnings": config_warnings,
+        # Status, never the value -- the same rule the vault entries above follow.
+        # A key that is configured but unreadable is reported as unreadable rather
+        # than as absent, because those two need opposite fixes.
+        "credentials": [
+            _mcp_config.credential_report(name, cfg=config_cfg)
+            for name in sorted(_mcp_config.section(config_cfg, "credentials"))
+            if not name.startswith("_")
+        ],
+    }
+
     return json.dumps({
         "python": sys.version.split()[0],
         "platform": sys.platform,
         "server_module_directory": os.path.dirname(os.path.abspath(__file__)),
+        "config": config_report,
         "servers_blocked_from_importing": blocked or "NONE",
         "server_status": server_status,
         "binaries": binaries,
@@ -466,7 +518,8 @@ def report_environment_capabilities() -> str:
             "is absent -- those entry points will fail at startup, not just at "
             "call time. Everything under missing_optional has a working fallback "
             "or disables a single tool. Credential vaults are created by you, not "
-            "by these tools; see mcp_setup.txt."
+            "by these tools; see mcp_setup.txt. config.credentials reports "
+            "whether each key in mcp_config.json resolves, never what it is."
         ),
     }, indent=2)
 

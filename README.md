@@ -94,7 +94,8 @@ code_insight.py       API surface, package metadata, import graph, complexity, R
 verification.py       differential test oracle, empirical complexity fitting
 environment.py        capability report, local dev server, MCP handshake probe
 
-_rag_config.py    ┐
+_mcp_config.py    ┐
+_rag_config.py    │
 exec_guard.py     ├─ required support modules, imported by the servers above
 gpu_plan.py       ┘
 
@@ -107,7 +108,7 @@ policy_guard.py              guardrail *enforcement* layer: a hash-chained,
                              `_check_policy_wiring.py` is what stops that
                              recurring. Read the limits below before calling it
                              a boundary.
-rag_config.json                configuration for rag-tools (models, corpus roots, chunking, sharing, memory shards, offline queue)
+mcp_config.json                the workspace-wide config every server reads: rag-tools settings (models, corpus roots, chunking, sharing, memory shards, offline queue), a `credentials` section for third-party API keys, and a `servers` section for each server's paths and addresses. Was `rag_config.json` while it held only rag-tools keys; those keys kept their names. Read it through `_mcp_config.py`.
 mcp_setup.txt                  the authoritative server-registration block + setup prose
 cline_mcp_settings.json        generated from mcp_setup.txt — per-machine artifact, not tracked, and not the live config
 master_tool_registry.json      generated from live tools/list handshakes
@@ -695,7 +696,7 @@ python _relocate.py
 It normalises the documented block back to relative entry points if anything put an
 absolute path in it, regenerates both artifacts for the directory containing
 `_relocate.py`, and prints what changed. It is idempotent. It does not touch
-`rag_config.json`, whose own paths are relative to the config file by default. Run
+`mcp_config.json`, whose own paths are relative to the config file by default. Run
 it again after a `git pull` that changed the block.
 
 Why the split at all: an absolute path in a tracked file is a locator. It publishes
@@ -704,7 +705,7 @@ which a client reports as a server that failed to start, never as a path that do
 not exist. `_check_portable_repo.py` keeps it that way.
 
 It reads HEAD, because the claim is about what is published: a local
-`rag_config.json` holding your own endpoints is a note in the report, not a failure.
+`mcp_config.json` holding your own endpoints is a note in the report, not a failure.
 It also reads the index, so the moment a locator is `git add`ed the gate fails and
 names the file to unstage — a push does not run the suite, and after the commit it is
 too late.
@@ -799,7 +800,7 @@ consumed rather than merely advertised. Flipping `multimodal.enabled` changes th
 store's fingerprint, so rebuild the index after it. Details in
 [`sentence_transform_model/README.md`](sentence_transform_model/README.md).
 
-`rag_config.json` controls where the corpus lives. Two keys matter when you
+`mcp_config.json` controls where the corpus lives. Two keys matter when you
 start:
 
 - `collaboration.shared_dir` — the one folder everyone shares. Point a team at a
@@ -1124,7 +1125,7 @@ Two things to know about this:
 ### Running the models on another machine
 
 `rag-tools` needs a model for three separate jobs, and each job is its own switch
-in `rag_config.json` under `remote_endpoints`. That block is optional and is **not**
+in `mcp_config.json` under `remote_endpoints`. That block is optional and is **not**
 in the config that ships with a fresh clone — everything runs on a local
 `llama-server` until you add it. Thinking of the three as independent settings,
 rather than one "is RAG on" switch, is what makes the errors make sense:

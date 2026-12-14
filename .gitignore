@@ -48,10 +48,42 @@ llama-server.exe
 local_shards/
 
 # A machine's own config variant, holding real endpoints and absolute paths.
-# rag_config.json is the only config that ships; this one is what a single
-# machine runs with, and it is the file most likely to reach a remote by an
-# accidental `git add .`.
+# The committed mcp_config.json is the sanitised template: blank endpoints, blank
+# keys, and paths relative to workspace_root. What a single machine actually runs
+# with is the file most likely to reach a remote by an accidental `git add .`,
+# so every spelling of it is ignored here.
+#
+# mcp_config.json is TRACKED, and .gitignore does not apply to a tracked file --
+# this entry is intent plus protection for a fresh clone, not the enforcement.
+# The thing that actually keeps a live edit out of a commit on THIS machine is:
+#   git update-index --skip-worktree mcp_config.json
+# Undo with --no-skip-worktree when you mean to change the shipped template.
+# Verify with: git ls-files -v mcp_config.json   (lowercase S = skipped)
+mcp_config.json
 rag_config_local_only.json
+
+# Hand-made backups of the live config. Windows names them "mcp_config - Copy.json";
+# a timestamped or numbered copy is just as likely. These hold the real key and the
+# real LAN address, and they sit in the repo root where `git add .` will find them.
+mcp_config*copy*.json
+mcp_config*Copy*.json
+mcp_config*.bak
+mcp_config*.json.bak
+
+# macOS AppleDouble sidecars and OS junk. A "._rag_config.json" materialises next
+# to a real config whenever this volume is mounted from a Mac. It is a resource
+# fork, never source, and it sat here untracked AND unignored -- so `git add .`
+# would have staged it alongside whatever else was in the root. Same for the
+# Windows and Finder bookkeeping files.
+._*
+.AppleDouble
+.LSOverride
+.DS_Store
+.Spotlight-V100
+.Trashes
+Thumbs.db
+ehthumbs.db
+desktop.ini
 
 # Per-machine MCP registration artifacts. They hold THIS checkout's absolute
 # paths, which is precisely what must never be published: an absolute path in a
@@ -67,3 +99,11 @@ cline_mcp_settings_open-webui.json
 .idea/
 .DS_Store
 Thumbs.db
+
+# rag_config.json is DEPRECATED -- mcp_config.json replaced it, and every key
+# it held now lives there. Ignored so a leftover local copy cannot be
+# re-committed by accident. This does not disable anything at runtime:
+# _mcp_config.config_path() still READS a rag_config.json as a fallback and
+# reports that it did, so an operator who has not renamed theirs yet keeps
+# working and is told to rename it.
+rag_config.json

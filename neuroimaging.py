@@ -33,6 +33,7 @@ import nibabel as nib
 # The guardrail layer. Imported, not merely present in the tree: a guard module
 # that nothing loads enforces nothing, which is the fault _check_policy_wiring.py
 # exists to make impossible. Installed below, once the tools exist.
+import _mcp_config  # noqa: E402
 import policy_guard  # noqa: E402
 
 from mcp.server.mcpserver import MCPServer
@@ -97,17 +98,42 @@ def _error(message, code: str = "INVALID_REQUEST") -> str:
     }, indent=2)
 
 
+def _subjects_dir():
+    """The FreeSurfer subjects directory, or "" when nobody configured one.
+
+    SUBJECTS_DIR wins over servers.neuroimaging.subjects_dir in mcp_config.json,
+    per the workspace precedence rule. The config key exists because an MCP server
+    is launched by a client whose environment nobody controls from the shell, so
+    "export SUBJECTS_DIR first" is not always an instruction that can be followed.
+    """
+    from_env = (os.environ.get("SUBJECTS_DIR") or "").strip()
+    if from_env:
+        return from_env
+    cfg, _source, error = _mcp_config.load()
+    if error:
+        return ""
+    return str(_mcp_config.get(
+        cfg, "servers.neuroimaging.subjects_dir", "") or "").strip()
+
+
 def _subjects_dir_or_error():
-    """Resolve $SUBJECTS_DIR, or return an actionable error string."""
-    subjects_dir = os.environ.get("SUBJECTS_DIR", "").strip()
+    """Resolve the FreeSurfer subjects directory, or return an actionable error."""
+    subjects_dir = _subjects_dir()
     if not subjects_dir:
         return None, (
-            "Error: SUBJECTS_DIR is not set. Point it at your FreeSurfer "
-            "subjects directory, or fetch the surface you need with neuromaps: "
-            "fetch_surface_data(subjects_dir, 'fsaverage', 'inflated')."
+            "Error: no FreeSurfer subjects directory is configured. Set the "
+            "SUBJECTS_DIR environment variable, or servers.neuroimaging."
+            "subjects_dir in mcp_config.json. Alternatively fetch the surface you "
+            "need with neuromaps: fetch_surface_data(subjects_dir, 'fsaverage', "
+            "'inflated')."
         )
     if not os.path.isdir(subjects_dir):
-        return None, f"Error: SUBJECTS_DIR does not exist: '{subjects_dir}'"
+        origin = ("SUBJECTS_DIR" if (os.environ.get("SUBJECTS_DIR") or "").strip()
+                  else "mcp_config.json")
+        return None, (
+            f"Error: the configured subjects directory does not exist: "
+            f"'{subjects_dir}' (read from {origin})"
+        )
     return subjects_dir, None
 
 

@@ -165,6 +165,16 @@ def selftest() -> str:
     # switched off rather than fixed.
     planted_unc = 'share = "%s%s%sPublic"' % (slash * 2, "plantedhost", slash)
     planted_share = 'share = "%s%s%sPublic"' % (slash * 2, "blackbox", slash)
+    # Assembled rather than written out, for the reason above and one reason more.
+    # The private-IPv4 rule fires only on .json (see is_json in scan_text), so a
+    # literal IPv4 in THIS .py is exempt from the very rule it demonstrates -- and
+    # that exemption is how a real host on the author's own LAN got published in a
+    # gate fixture, in a file whose whole job is to stop exactly that. Any RFC1918
+    # address keeps the self-test valid, because PRIVATE_V4 matches
+    # 192.168/10.x/172.16-31; this one is documentation space and belongs to
+    # nobody. Do not replace it with the address of a machine you are using.
+    planted_ip = '{"base_url": "http://%s.%s.%s.%s:8081"}' % (
+        "192", "168", "122", "1")
     planted = [
         ("backslash root", 'x = r"%s%s_scratch"'
          % (root.replace("/", slash), slash), "repo root"),
@@ -173,8 +183,7 @@ def selftest() -> str:
          % (root.replace("/", slash * 2), slash), "repo root"),
         ("named UNC host", planted_unc, "UNC share"),
         ("second named host", planted_share, "UNC share"),
-        ("private IPv4 in config", '{"base_url": "http://192.168.0.224:8081"}',
-         "LAN address"),
+        ("private IPv4 in config", planted_ip, "LAN address"),
     ]
     for label, text, want in planted:
         name = "probe.json" if want == "LAN address" else "probe.py"
@@ -234,8 +243,29 @@ def tracked_files():
     if listing is None:
         return "working tree; git unavailable", _walk(), set()
     changed = _git("diff", "--name-only", "HEAD") or ""
-    return "HEAD at commit time", [p for p in listing.split("\0") if p], \
-        {p for p in changed.splitlines() if p}
+    modified = {p for p in changed.splitlines() if p}
+    # `git diff` cannot see a skip-worktree or assume-unchanged file: git has been
+    # told to believe the worktree matches the index, so a live config carrying a
+    # real LAN address reports as UNMODIFIED. This function is what decides whether
+    # a file is judged from HEAD or from disk, so such a file fell through to disk
+    # and got flagged for locators that exist only on this machine and nothing
+    # publishes. They are precisely "tracked but locally edited", which is the case
+    # `modified` already exists to handle, so they join it and are judged from HEAD.
+    # Published content stays covered either way: HEAD is still scanned, and the
+    # index is checked separately by staged_changes(), which skip-worktree does not
+    # blind, because `git diff --cached` compares blobs, not the worktree.
+    verbose = _git("ls-files", "-v")
+    if verbose:
+        for line in verbose.splitlines():
+            if len(line) < 3 or line[1] != " ":
+                continue
+            flag, path = line[0], line[2:]
+            # 'S' is skip-worktree; a lowercase letter is assume-unchanged. 'H' is
+            # an ordinary tracked file and must stay out of this set, or every file
+            # would be read from HEAD and a staged edit would go unjudged.
+            if flag == "S" or flag.islower():
+                modified.add(path)
+    return "HEAD at commit time", [p for p in listing.split("\0") if p], modified
 
 
 def _walk():

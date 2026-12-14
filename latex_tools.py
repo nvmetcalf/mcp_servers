@@ -97,9 +97,9 @@ DEFAULT_EQUATION_PNG = "./equation.png"
 
 def _configured_output(key, requested, built_in_default):
     """Where a tool writes: explicit argument first, then tool_outputs.<key>
-    from rag_config.json, then this server's built-in default.
+    from mcp_config.json, then this server's built-in default.
 
-    Guarded function-local import: rag_config.json belongs to rag-tools and
+    Guarded function-local import: mcp_config.json belongs to rag-tools and
     this server must boot without it, so a missing or broken config falls back
     to exactly the path used before the key existed. A relative configured
     value resolves against paths.workspace_root, NOT the process working
@@ -133,7 +133,7 @@ def validate_and_compile_latex(
     Run it twice if you have cross-references or a bibliography.
 
     output_dir empty (the default) uses tool_outputs.latex_build from
-    rag_config.json when set, else ./latex_build.
+    mcp_config.json when set, else ./latex_build.
     """
     output_dir = _configured_output("latex_build", output_dir,
                                     DEFAULT_LATEX_BUILD)
@@ -348,7 +348,7 @@ def render_latex_equation_to_png(
     validate_and_compile_latex.
 
     output_path empty (the default) uses tool_outputs.equation_png from
-    rag_config.json when set, else ./equation.png.
+    mcp_config.json when set, else ./equation.png.
     """
     output_path = _configured_output("equation_png", output_path,
                                      DEFAULT_EQUATION_PNG)

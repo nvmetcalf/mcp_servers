@@ -368,38 +368,89 @@ institution and are not guessable:
     LONI_SESSION_COOKIE           optional fallback, 'name=value;name=value', for
                                   institutions whose SSO blocks password posts
 
-NCBI asks for a contact address when you use Entrez heavily:
-    NCBI_EMAIL                    optional, defaults to researcher@localhost
+4a. THE CONFIG FILE: mcp_config.json
 
-OpenAlex runs a shared open queue and a faster polite queue:
-    OPENALEX_MAILTO               optional, your address. Setting it moves
+Every server reads one file, mcp_config.json, sitting beside the server modules.
+It used to be rag_config.json and held only rag-tools settings; the rag-tools
+keys kept their names and positions, and two new sibling sections hold what the
+other servers need:
+
+    credentials     API keys for third-party services. The only section holding
+                    secrets. Each entry takes api_key inline, or api_key_file
+                    naming a file that is not tracked -- inline means the key
+                    enters the repository history, so the file is usually the
+                    better choice. A file that cannot be read is reported as
+                    unreadable rather than as absent, because those two need
+                    opposite fixes.
+    servers         Per-server paths and addresses, keyed by module name. Only
+                    servers with something configurable appear; the closed-form
+                    math and graphics servers read no settings at all.
+
+Read it through _mcp_config.py, never with your own open(). load() re-reads on
+mtime change so a hand edit takes effect without restarting a server, and
+config_path() is the single place that decides which file wins -- MCP_CONFIG,
+then the deprecated RAG_CONFIG, then mcp_config.json, then a leftover
+rag_config.json -- and it says which route it took, because an edit that goes to
+a file nothing reads is otherwise invisible.
+
+PRECEDENCE, the same everywhere: explicit argument, then environment variable,
+then mcp_config.json, then the built-in default. So every variable below has a
+config equivalent, and the variable wins.
+
+report_environment_capabilities returns a config block naming the file in use,
+what is wrong with it, and whether each credential resolves -- presence and
+source only, never a value.
+
+NCBI asks for a contact address when you use Entrez heavily:
+    NCBI_EMAIL                    optional, defaults to researcher@localhost;
+                                  overrides servers.research_tools.ncbi_email
+
+OpenAlex rate-limits anonymous traffic, and a key is the only real answer:
+    OPENALEX_MAILTO               optional, your address, sent as mailto= on
                                   search_the_web, trace_citation_network and
-                                  resolve_open_access_pdf onto the polite queue,
-                                  which is the difference between a 429 and a
-                                  normal answer under load. It is also appended to
-                                  the User-Agent sent to OpenAlex, Wikipedia and
+                                  resolve_open_access_pdf. It marks the request as
+                                  coming from a known contact and earns a modest
+                                  allowance. It is NOT a separate faster queue,
+                                  and it does not stop HTTP 429 under load --
+                                  measured here, anonymous searches were 429ing
+                                  while DOI lookups succeeded. It is also appended
+                                  to the User-Agent sent to OpenAlex, Wikipedia and
                                   NCBI, so a site under load can reach you instead
                                   of blocking you. It is never sent to arbitrary
-                                  pages the tools scrape.
+                                  pages the tools scrape. Overrides
+                                  credentials.openalex.mailto.
+    OPENALEX_API_KEY              optional, and the one to set if academic search
+                                  matters to you. Free at developers.openalex.org.
+                                  Overrides credentials.openalex.api_key and
+                                  credentials.openalex.api_key_file.
 
 A local library is checked before the network is used:
     PAPER_LIBRARY_DIR             optional, path-separator separated. Extra
                                   read-only directories that find_local_paper
                                   searches, and that resolve_open_access_pdf
                                   consults before it probes any publisher URL.
+                                  Overrides servers.paper_ingest.paper_library_dir
+                                  rather than adding to it, so setting it to
+                                  narrow the search really does narrow it.
                                   download_paper_pdf's own output_dir is always
                                   searched too. Nothing is ever written here --
                                   the tools read and re-hash, they do not cache
                                   into a corpus you may also be reading by hand.
 
-These tools present one stable, self-describing client identity and honour
-Retry-After when a server asks to be waited on. They do not rotate User-Agent
-strings, and that is deliberate: rotating them from a single client is the
-behaviour a bot farm shows, and it draws the block it was meant to dodge.
+The OpenAlex client waits when it is told to, up to a bound. A 429 or 5xx is
+retried after the server's own Retry-After, inside an eight-second total budget,
+and giving up names the status, the attempt count and whether a key is in play.
+The bound is deliberate: OpenAlex sends Retry-After values in whole minutes when
+it is loaded, and a tool that obeyed those exactly would hold a call open for a
+quarter of an hour rather than answer. These tools present one stable,
+self-describing client identity and do not rotate User-Agent strings; rotating
+them from a single client is the behaviour a bot farm shows, and it draws the
+block it was meant to dodge.
 
 FreeSurfer, if you use the surface tools:
     SUBJECTS_DIR                  the FreeSurfer subjects directory that
-                                  convert_mni152_to_surface_fsaverage needs
+                                  convert_mni152_to_surface_fsaverage needs;
+                                  overrides servers.neuroimaging.subjects_dir
 
 Call report_environment_capabilities to see which of these are actually set; it
 reports presence only and never returns a value.
@@ -420,7 +471,7 @@ pretending to have run:
 6. RUN THE RAG MODELS ON ANOTHER MACHINE (OPTIONAL)
 
 rag-tools needs a model for three jobs, and each one is a separate switch in
-rag_config.json under remote_endpoints. That block is optional and is absent from
+mcp_config.json under remote_endpoints. That block is optional and is absent from
 the config that ships with a fresh clone -- add it yourself; everything runs on a
 local llama-server without it. The three fail independently, so treat them
 as three settings rather than as one "is RAG on" switch:
@@ -556,7 +607,7 @@ The twenty-eight checks it wraps:
                                  home or user name, this host, a named UNC share, or
                                  a private IPv4 inside a shipped config. It reads
                                  HEAD, because the claim is about what is published
-                                 -- a local rag_config.json holding this machine's
+                                 -- a local mcp_config.json holding this machine's
                                  endpoints is a note, not a failure -- and it reads
                                  the INDEX as well, so a locator staged for commit
                                  fails here rather than in the push, which is the
