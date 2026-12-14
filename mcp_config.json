@@ -295,7 +295,8 @@
   "chunking": {
     "strategy": "recursive",
     "unit": "token",
-    "max_tokens": 384,
+    "max_tokens": 1024,
+    "_max_tokens_note": "Two constraints, and both fail silently, so they are recorded here rather than left to memory. (1) This value is inside the store fingerprint: raising it invalidates every existing index and then EVERY read refuses with FINGERPRINT_MISMATCH, keyword search included, because the full-text index is built from chunk rows too -- until the index is rebuilt. (2) It must not exceed the embedding endpoint physical batch size (llama-server -ub), which is a property of the server actually serving the role and not of runtime.ubatch_size, a value the client reads from the flags it would pass to a server it launches itself. A single input over that ceiling is refused with an HTTP 500, and the retry ladder only splits a batch when it holds more than one input, so one over-ceiling chunk can never be rescued. The entry keeps its row and still reports published:true while holding zero chunks, which makes it invisible to vector and keyword retrieval alike. Measured on this corpus at -ub 2048: 1024 held recall@10 at 0.875 against 384 with a 4x smaller index, MRR 0.7708 to 0.7604, which is one rank position across a 16-case set and not a demonstrated regression.",
     "overlap_tokens": 64,
     "_overlap_note": "For prose. On code and tables it duplicates rows across chunks and inflates apparent relevance; set 0 for those.",
     "respect_boundaries": [
